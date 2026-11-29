@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 )
 
 func TestExtractStackFilesCleanSlateAndHostFiles(t *testing.T) {
@@ -43,25 +45,27 @@ func TestExtractStackFilesCleanSlateAndHostFiles(t *testing.T) {
 	if _, statErr := os.Stat(staleFile); !os.IsNotExist(statErr) {
 		t.Fatalf("expected stale file to be cleared before extraction")
 	}
-	stackRoot, openErr := os.OpenRoot(stackDir)
-	if openErr != nil {
-		t.Fatalf("open stack root: %v", openErr)
-	}
-	defer func() {
-		if closeErr := stackRoot.Close(); closeErr != nil {
-			t.Errorf("close stack root: %v", closeErr)
-		}
-	}()
-	extracted, readErr := stackRoot.ReadFile("app.txt")
+	extracted, readErr := readFileInDir(t, stackDir, "app.txt")
 	if readErr != nil || string(extracted) != "hello" {
 		t.Fatalf("expected extracted app.txt, got %q, err=%v", string(extracted), readErr)
 	}
-	if len(runner.calls) != 1 || runner.calls[0].name != "zstd" || !slices.Equal(runner.calls[0].args, []string{"-dc"}) {
-		t.Fatalf("unexpected zstd extract call: %+v", runner.calls)
-	}
+	assertTwoZstdExtractCalls(t, runner.calls)
 
 	if err := engine.ExtractHostFiles(ctx, filepath.Join(tmp, "site1_host_files.tar.zst"), []string{"../etc/passwd"}); err == nil {
 		t.Fatalf("expected path traversal rejection in ExtractHostFiles")
+	}
+}
+
+func assertTwoZstdExtractCalls(t *testing.T, calls []recordedTarCall) {
+	t.Helper()
+	var zstdCallCount int
+	for _, call := range calls {
+		if call.name == cmdexec.BinZstd && slices.Equal(call.args, []string{"-dc"}) {
+			zstdCallCount++
+		}
+	}
+	if len(calls) != 2 || zstdCallCount != 2 {
+		t.Fatalf("unexpected zstd extract calls: %+v", calls)
 	}
 }
 
@@ -269,6 +273,17 @@ func TestExtractTarMembersValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			reader: makeTestTar(t,
+				[]*tar.Header{
+					{Name: "dup_member.txt", Typeflag: tar.TypeReg, Size: 1},
+					{Name: "./dup_member.txt", Typeflag: tar.TypeReg, Size: 1},
+				},
+				[][]byte{[]byte("a"), []byte("b")},
+			),
+			name:    "duplicate_container_member_rejected",
+			wantErr: true,
+		},
+		{
 			setupDst: func(t *testing.T, base string) (string, *os.Root) {
 				t.Helper()
 				dst, rootObj := createTestDstRoot(t, filepath.Join(base, "dst"))
@@ -282,6 +297,17 @@ func TestExtractTarMembersValidation(t *testing.T) {
 				[][]byte{[]byte("data")},
 			),
 			name:    "member_directory_mkdir_failure",
+			wantErr: true,
+		},
+		{
+			reader: makeTestTar(t,
+				[]*tar.Header{
+					{Name: "dup_member.txt", Typeflag: tar.TypeReg, Size: 1},
+					{Name: "./dup_member.txt", Typeflag: tar.TypeReg, Size: 1},
+				},
+				[][]byte{[]byte("a"), []byte("b")},
+			),
+			name:    "duplicate_container_member_rejected",
 			wantErr: true,
 		},
 		{
@@ -390,7 +416,7 @@ func TestExtractStackFilesCleanSlateErrors(t *testing.T) {
 	}
 
 	validArchive := filepath.Join(root, "valid_stack.tar.zst")
-	if err := os.WriteFile(validArchive, []byte("stub"), 0o600); err != nil {
+	if err := os.WriteFile(validArchive, makeDefaultFakeTarBytes(), 0o600); err != nil {
 		t.Fatalf("write validArchive: %v", err)
 	}
 
@@ -498,14 +524,17 @@ func TestExtractHostFiles(t *testing.T) {
 	hostArchive := filepath.Join(tmp, "host.tar.zst")
 	rawHostTar := makeCustomTarBytes(t, []customTarEntry{
 		{header: &tar.Header{Name: "etc/cron.d/job_ok", Mode: 0o600, Typeflag: tar.TypeReg, Size: 5}, body: []byte("cron1")},
+		{header: &tar.Header{Name: "etc/cron.d/job_root_err", Mode: 0o600, Typeflag: tar.TypeReg, Size: 5}, body: []byte("cron2")},
 	})
 	if err := os.WriteFile(hostArchive, rawHostTar, 0o600); err != nil {
 		t.Fatalf("write host archive: %v", err)
 	}
 
-	origOpenHostRoot := openHostRoot
+	origHostBaseDir := hostExtractBaseDir
+	origOpenRoot := openRoot
 	t.Cleanup(func() {
-		openHostRoot = origOpenHostRoot
+		hostExtractBaseDir = origHostBaseDir
+		openRoot = origOpenRoot
 	})
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -561,15 +590,13 @@ func TestExtractHostFiles(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			hostExtractBaseDir = t.TempDir()
 			if tt.failRoot {
-				openHostRoot = func() (*os.Root, error) {
+				openRoot = func(string) (*os.Root, error) {
 					return nil, errors.New("simulated host root error")
 				}
 			} else {
-				hostDir := t.TempDir()
-				openHostRoot = func() (*os.Root, error) {
-					return os.OpenRoot(hostDir)
-				}
+				openRoot = origOpenRoot
 			}
 			runner := &fakeArchiveRunner{zstdErr: tt.zstdErr}
 			engine := NewEngine(runner)
@@ -838,5 +865,17 @@ func TestExtractTarMembersStreamOverflowMock(t *testing.T) {
 	)
 	if err := extractTarMembers(context.Background(), reader, dst, rootObj, ContainerLimits{MaxEntries: 10, MaxBytes: 10}); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
 		t.Fatalf("expected stream overflow error from extractTarMembers, got %v", err)
+	}
+
+	writeRootFileFn = origWriteRootFile
+	dupReader := makeTestTar(t,
+		[]*tar.Header{
+			{Name: "dup_extract.txt", Typeflag: tar.TypeReg, Size: 1, Mode: 0o600},
+			{Name: "./dup_extract.txt", Typeflag: tar.TypeReg, Size: 1, Mode: 0o600},
+		},
+		[][]byte{[]byte("a"), []byte("b")},
+	)
+	if err := extractTarMembers(context.Background(), dupReader, dst, rootObj, ContainerLimits{MaxEntries: 10, MaxBytes: 1024}); err == nil || !strings.Contains(err.Error(), "duplicate container member") {
+		t.Fatalf("expected duplicate container member error from extractTarMembers, got %v", err)
 	}
 }

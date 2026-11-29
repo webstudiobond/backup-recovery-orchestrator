@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 )
 
@@ -27,13 +28,14 @@ const (
 )
 
 var (
-	osLstat          = os.Lstat
-	osStat           = os.Stat
-	osMkdirAll       = os.MkdirAll
-	osGeteuid        = os.Geteuid
-	randRead         = rand.Read
-	rootRemoveAll    = (*os.Root).RemoveAll
-	sameFilesystemFn = defaultSameFilesystem
+	osLstat              = os.Lstat
+	osStat               = os.Stat
+	osMkdirAll           = os.MkdirAll
+	osGeteuid            = os.Geteuid
+	randRead             = rand.Read
+	rootRemoveAll        = (*os.Root).RemoveAll
+	sameFilesystemFn     = defaultSameFilesystem
+	measureReclaimableFn = archive.MeasureReclaimableStackUsage
 )
 
 func backupWorkDir(backupRoot string) string {
@@ -205,17 +207,34 @@ func (o *Orchestrator) checkRestoreFreeSpace(
 	workDir string,
 	stackDir string,
 	filesUncompressedBytes int64,
+	willExtractFiles bool,
 ) error {
 	info, statErr := osStat(filepath.Clean(archivePath))
 	if statErr != nil {
 		return fmt.Errorf("stat archive %q: %w", archivePath, statErr)
 	}
 	archiveBytes := uint64(max(info.Size(), 0))
-	stackRequired := max(archiveBytes, uint64(max(filesUncompressedBytes, 0)))
+	var stackRequired uint64
+
+	if willExtractFiles {
+		stackRequired = max(archiveBytes, uint64(max(filesUncompressedBytes, 0)))
+		reclaim, recErr := measureReclaimableFn(ctx, stackDir)
+		if recErr != nil {
+			return fmt.Errorf("measure reclaimable stack_dir usage: %w", recErr)
+		}
+		stackRequired -= min(stackRequired, reclaim.DiskBytes)
+	}
 
 	workRequired := archiveBytes
 	if workDir == backupWorkDir(global.BackupRoot) && global.MinFreeGB > 0 {
 		workRequired += restoreWorkBufferByte
+	}
+
+	if err := o.LVM.CheckFreeSpaceBytes(ctx, workDir, workRequired); err != nil {
+		return fmt.Errorf("check free space for restore work directory: %w", err)
+	}
+	if stackRequired == 0 {
+		return nil
 	}
 
 	if sameFilesystemFn(workDir, stackDir) {
@@ -229,13 +248,18 @@ func (o *Orchestrator) checkRestoreFreeSpace(
 		return nil
 	}
 
-	if err := o.LVM.CheckFreeSpaceBytes(ctx, workDir, workRequired); err != nil {
-		return fmt.Errorf("check free space for restore work directory: %w", err)
-	}
 	if err := o.LVM.CheckFreeSpaceBytes(ctx, stackDir, stackRequired); err != nil {
 		return fmt.Errorf("check free space for stack_dir: %w", err)
 	}
 	return nil
+}
+
+func postUnpackReserveBytes(global *config.GlobalConfig, stackDir string) uint64 {
+	workDir := resolveRestoreWorkDir(global)
+	if workDir == backupWorkDir(global.BackupRoot) && global.MinFreeGB > 0 && sameFilesystemFn(workDir, stackDir) {
+		return restoreWorkBufferByte
+	}
+	return 0
 }
 
 func addUint64Checked(a, b uint64) (uint64, bool) {

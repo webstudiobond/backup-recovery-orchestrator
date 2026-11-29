@@ -22,10 +22,16 @@ func (o *Orchestrator) restoreHostFiles(ctx context.Context, rctx *restoreExecut
 	if rctx.manifest.HostFilesArchive == "" {
 		return errors.New("manifest missing host_files_archive")
 	}
-	hostTar := filepath.Join(rctx.unpackDir, rctx.manifest.HostFilesArchive)
-	limit := effectiveInnerExtractLimit(rctx.manifest.HostFilesUncompressedBytes, rctx.global)
-	if err := o.Archive.ExtractHostFilesWithLimits(ctx, hostTar, rctx.hostFiles, limit); err != nil {
-		return fmt.Errorf("extract host_files: %w", err)
+	if rctx.hostFile != nil {
+		if err := o.Archive.ExtractValidatedHostArchiveFile(ctx, rctx.hostFile, rctx.manifest.HostFilesArchive, rctx.hostFiles, rctx.hostLimit); err != nil {
+			return fmt.Errorf("extract host_files: %w", err)
+		}
+	} else {
+		hostTar := filepath.Join(rctx.unpackDir, rctx.manifest.HostFilesArchive)
+		limit := effectiveInnerExtractLimit(rctx.manifest.HostFilesUncompressedBytes, globalMaxUncompressedBytes(rctx.global))
+		if err := o.Archive.ExtractHostFilesWithLimits(ctx, hostTar, rctx.hostFiles, limit); err != nil {
+			return fmt.Errorf("extract host_files: %w", err)
+		}
 	}
 
 	var hostConfigs []config.HostFileConfig
@@ -170,7 +176,7 @@ func (o *Orchestrator) restoreSingleManifestDB(ctx context.Context, rctx *restor
 		Secrets: dbMeta.Secrets,
 	}
 	dumpPath := filepath.Join(rctx.unpackDir, filepath.FromSlash(dbMeta.ArtifactPath))
-	limit := effectiveInnerExtractLimit(dbMeta.UncompressedBytes, rctx.global)
+	limit := effectiveInnerExtractLimit(dbMeta.UncompressedBytes, globalMaxUncompressedBytes(rctx.global))
 	if err := o.Database.RestoreFromFileWithLimit(ctx, rctx.manifest.ComposeFile, &dbCfg, dumpPath, limit); err != nil {
 		return fmt.Errorf("import database %q: %w", dbMeta.ID, err)
 	}

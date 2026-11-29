@@ -53,6 +53,7 @@ func UnpackContainerWithLimits(ctx context.Context, tarPath, dstDir string, limi
 
 func extractTarMembers(ctx context.Context, r io.Reader, cleanDst string, root *os.Root, limits ContainerLimits) error {
 	tr := tar.NewReader(r)
+	seenMembers := make(map[string]struct{})
 	var (
 		entries    int
 		totalBytes int64
@@ -87,6 +88,11 @@ func extractTarMembers(ctx context.Context, r io.Reader, cleanDst string, root *
 		if pathErr != nil {
 			return pathErr
 		}
+		cleanMember := filepath.ToSlash(relOS)
+		if _, dup := seenMembers[cleanMember]; dup {
+			return fmt.Errorf("duplicate container member %q", cleanMember)
+		}
+		seenMembers[cleanMember] = struct{}{}
 
 		targetDir := filepath.Dir(target)
 		if mkErr := os.MkdirAll(targetDir, 0o750); mkErr != nil {
@@ -155,15 +161,13 @@ func clearDirectoryContents(dir string) error {
 }
 
 func cleanArchiveMember(cleanDst, raw string) (relOS, targetPath string, err error) {
-	if raw == "" || strings.HasPrefix(raw, "/") || strings.Contains(raw, "\x00") {
-		return "", "", fmt.Errorf("invalid archive member path %q", raw)
+	cleanMember, err := sanitizeTarMemberPath(raw)
+	if err != nil {
+		return "", "", err
 	}
-	cleanRel := filepath.Clean(filepath.FromSlash(raw))
-	target := filepath.Join(cleanDst, cleanRel)
-	if !strings.HasPrefix(target, cleanDst+string(filepath.Separator)) {
-		return "", "", fmt.Errorf("unsafe archive member path %q", raw)
-	}
-	return cleanRel, target, nil
+	relOS = filepath.FromSlash(cleanMember)
+	targetPath = filepath.Join(cleanDst, relOS)
+	return relOS, targetPath, nil
 }
 
 func sanitizeTarMemberPath(raw string) (string, error) {

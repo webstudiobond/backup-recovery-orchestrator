@@ -9,6 +9,7 @@ const (
 	DefaultZstdLevel                = 6
 	DefaultMinFreeGB                = 3
 	DefaultMaxArchiveGB             = 100
+	DefaultMaxUncompressedGB        = 200
 	DefaultLocalRetention           = 3
 	DefaultRemoteRetain             = 7
 	DefaultWaitTimeoutSec           = 30
@@ -53,7 +54,20 @@ type GlobalConfig struct {
 	Destinations      []DestinationConfig `json:"destinations"`
 	MinFreeGB         uint64              `json:"min_free_gb"`
 	MaxArchiveGB      uint64              `json:"max_archive_gb"`
+	MaxUncompressedGB uint64              `json:"max_uncompressed_gb,omitempty"`
 	ZstdLevel         int                 `json:"zstd_level"`
+}
+
+// EffectiveMaxUncompressedGB returns the configured uncompressed stream ceiling or max(DefaultMaxUncompressedGB, MaxArchiveGB).
+func (g *GlobalConfig) EffectiveMaxUncompressedGB() uint64 {
+	archiveGB := uint64(DefaultMaxArchiveGB)
+	if g != nil && g.MaxArchiveGB > 0 {
+		archiveGB = g.MaxArchiveGB
+	}
+	if g != nil && g.MaxUncompressedGB > 0 {
+		return g.MaxUncompressedGB
+	}
+	return max(uint64(DefaultMaxUncompressedGB), archiveGB)
 }
 
 // LVMConfig identifies the volume group, origin logical volume, and temporary snapshot mount target.

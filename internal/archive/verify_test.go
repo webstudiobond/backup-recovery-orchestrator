@@ -504,7 +504,288 @@ func TestVerifyContainerStreamOverflowMock(t *testing.T) {
 		hashReaderFn = origHashReader
 	})
 
-	if _, _, err := hashContainerEntry(strings.NewReader("x"), "overflow.txt", 10, ContainerLimits{MaxBytes: 10}); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+	if _, _, err := hashContainerEntry(strings.NewReader("x"), "overflow.txt", 1, 10, ContainerLimits{MaxBytes: 10}); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
 		t.Fatalf("expected stream overflow error from hashContainerEntry, got %v", err)
+	}
+	hashReaderFn = origHashReader
+	if _, _, err := hashContainerEntry(strings.NewReader("x"), "short.txt", 10, 100, ContainerLimits{MaxBytes: 100}); err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("expected size mismatch error from hashContainerEntry, got %v", err)
+	}
+}
+
+func buildDeepVerifyContainer(
+	t *testing.T,
+	filesName, hostName string,
+	filesPayload, hostPayload []byte,
+	filesUncompressed, hostUncompressed int64,
+) string {
+	t.Helper()
+
+	tarPath := filepath.Join(t.TempDir(), "container.tar")
+	artifacts := make(map[string]string)
+	var entries []customTarEntry
+	if filesName != "" {
+		sum := sha256.Sum256(filesPayload)
+		artifacts[filesName] = hex.EncodeToString(sum[:])
+		entries = append(entries, customTarEntry{
+			header: &tar.Header{Name: filesName, Mode: 0o600, Typeflag: tar.TypeReg, Size: int64(len(filesPayload))},
+			body:   filesPayload,
+		})
+	}
+	if hostName != "" {
+		sum := sha256.Sum256(hostPayload)
+		artifacts[hostName] = hex.EncodeToString(sum[:])
+		entries = append(entries, customTarEntry{
+			header: &tar.Header{Name: hostName, Mode: 0o600, Typeflag: tar.TypeReg, Size: int64(len(hostPayload))},
+			body:   hostPayload,
+		})
+	}
+
+	var manBuf strings.Builder
+	manBuf.WriteString(`{"schema_version":1`)
+	if filesName != "" {
+		fmt.Fprintf(&manBuf, `,"files_archive":%q,"files_uncompressed_bytes":%d`, filesName, filesUncompressed)
+	}
+	if hostName != "" {
+		fmt.Fprintf(&manBuf, `,"host_files_archive":%q,"host_files_uncompressed_bytes":%d`, hostName, hostUncompressed)
+	}
+	manBuf.WriteString(`,"artifacts":{`)
+	first := true
+	for k, v := range artifacts {
+		if !first {
+			manBuf.WriteByte(',')
+		}
+		first = false
+		fmt.Fprintf(&manBuf, `%q:%q`, k, v)
+	}
+	manBuf.WriteString(`}}`)
+	manBytes := []byte(manBuf.String())
+
+	allEntries := append([]customTarEntry{
+		{header: &tar.Header{Name: ManifestFilename, Mode: 0o600, Typeflag: tar.TypeReg, Size: int64(len(manBytes))}, body: manBytes},
+	}, entries...)
+	if err := os.WriteFile(tarPath, makeCustomTarBytes(t, allEntries), 0o600); err != nil {
+		t.Fatalf("write container tar: %v", err)
+	}
+	return tarPath
+}
+
+func TestEngineVerifyContainerDeepChecks(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	validFilesTar := makeDefaultFakeTarBytes()
+	validHostTar := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "etc/cron.d/ok", Typeflag: tar.TypeReg, Mode: 0o600, Size: 2}, body: []byte("ok")},
+	})
+	poisonFiles := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "verify_hardlink", Typeflag: tar.TypeLink, Linkname: "verify_hard_target"}},
+	})
+	poisonHost := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "etc/sym", Typeflag: tar.TypeSymlink, Linkname: "/etc/hosts"}},
+	})
+
+	cases := []struct {
+		ctx     context.Context
+		tarPath string
+		name    string
+		wantErr string
+	}{
+		{
+			ctx:     canceledCtx,
+			tarPath: filepath.Join(t.TempDir(), "unused.tar"),
+			name:    "canceled_context",
+			wantErr: "context canceled",
+		},
+		{
+			ctx:     ctx,
+			tarPath: filepath.Join(t.TempDir(), "missing_container.tar"),
+			name:    "missing_container",
+			wantErr: "open container",
+		},
+		{
+			ctx:     ctx,
+			tarPath: buildDeepVerifyContainer(t, "site_files.tar.zst", "site_host.tar.zst", validFilesTar, validHostTar, int64(len(validFilesTar)), int64(len(validHostTar))),
+			name:    "valid_container",
+		},
+		{
+			ctx:     ctx,
+			tarPath: buildDeepVerifyContainer(t, "poison_files.tar.zst", "", poisonFiles, nil, int64(len(poisonFiles)), 0),
+			name:    "poison_inner_files",
+			wantErr: "verify inner files archive",
+		},
+		{
+			ctx:     ctx,
+			tarPath: buildDeepVerifyContainer(t, "ok_files.tar.zst", "poison_host.tar.zst", validFilesTar, poisonHost, int64(len(validFilesTar)), int64(len(poisonHost))),
+			name:    "poison_inner_host",
+			wantErr: "verify inner host_files archive",
+		},
+	}
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := engine.VerifyContainer(tc.ctx, tc.tarPath)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestVerifyLimitsSparseDupAndInnerErrors(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	if got := ContainerLimitsFromConfig(0, 0); got.MaxBytes != 100*bytesPerGiB || got.MaxUncompressedBytes != 200*bytesPerGiB {
+		t.Fatalf("unexpected default ContainerLimitsFromConfig: %+v", got)
+	}
+	if got := ContainerLimitsFromConfig(250, 0); got.MaxUncompressedBytes != 250*bytesPerGiB {
+		t.Fatalf("expected max_uncompressed_gb fallback to match 250 GiB, got %+v", got)
+	}
+	if got := ContainerLimitsFromConfig(10, 50); got.MaxBytes != 10*bytesPerGiB || got.MaxUncompressedBytes != 50*bytesPerGiB {
+		t.Fatalf("unexpected explicit ContainerLimitsFromConfig: %+v", got)
+	}
+
+	if got := effectiveInnerVerifyLimit(100, 1024); got != 100 {
+		t.Fatalf("expected declared limit 100, got %d", got)
+	}
+	if got := effectiveInnerVerifyLimit(0, 1024); got != 1024 {
+		t.Fatalf("expected fallback limit 1024, got %d", got)
+	}
+	if got := effectiveInnerVerifyLimit(2048, 1024); got != 1024 {
+		t.Fatalf("expected clamped limit 1024, got %d", got)
+	}
+
+	sparseHdr := &tar.Header{
+		Name:       "sparse.bin",
+		Typeflag:   tar.TypeReg,
+		Size:       4,
+		PAXRecords: map[string]string{"GNU.sparse.size": "4096"},
+	}
+	if err := validateContainerEntryHeader(sparseHdr, 1024, ContainerLimits{MaxBytes: 1024}); err == nil || !strings.Contains(err.Error(), "sparse tar entry") {
+		t.Fatalf("expected sparse entry error, got %v", err)
+	}
+
+	dupTarBytes := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "dup_member.bin", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, body: []byte("a")},
+		{header: &tar.Header{Name: "./dup_member.bin", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, body: []byte("b")},
+	})
+	if _, err := readAndVerifyTar(ctx, bytes.NewReader(dupTarBytes), normalizeContainerLimits(ContainerLimits{})); err == nil || !strings.Contains(err.Error(), "duplicate container member") {
+		t.Fatalf("expected duplicate container member error, got %v", err)
+	}
+}
+
+func TestVerifyInnerArchivesFromTarErrors(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	engine := NewEngine(&fakeArchiveRunner{})
+
+	innerCases := []struct {
+		ctx      context.Context
+		manifest *Manifest
+		stream   io.Reader
+		name     string
+		wantErr  string
+	}{
+		{
+			ctx:      ctx,
+			manifest: &Manifest{FilesArchive: "../escape.tar.zst"},
+			stream:   bytes.NewReader(nil),
+			name:     "unsafe_manifest_files_archive",
+			wantErr:  "unsafe manifest",
+		},
+		{
+			ctx:      ctx,
+			manifest: &Manifest{FilesArchive: "absent_files.tar.zst"},
+			stream:   bytes.NewReader(nil),
+			name:     "missing_files_artifact_sum",
+			wantErr:  "missing from verified container artifacts",
+		},
+		{
+			ctx:      ctx,
+			manifest: &Manifest{HostFilesArchive: "absent_host.tar.zst"},
+			stream:   bytes.NewReader(nil),
+			name:     "missing_host_artifact_sum",
+			wantErr:  "missing from verified container artifacts",
+		},
+		{
+			ctx:      canceledCtx,
+			manifest: &Manifest{},
+			stream:   bytes.NewReader(nil),
+			name:     "canceled_during_reverify",
+			wantErr:  "context canceled",
+		},
+		{
+			ctx:      ctx,
+			manifest: &Manifest{},
+			stream:   &failingReader{err: errors.New("corrupt second pass")},
+			name:     "corrupt_tar_stream",
+			wantErr:  "re-read container tar header",
+		},
+		{
+			ctx:      ctx,
+			manifest: &Manifest{},
+			stream: bytes.NewReader(makeCustomTarBytes(t, []customTarEntry{
+				{header: &tar.Header{Name: "../bad_second_pass", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, body: []byte("x")},
+			})),
+			name:    "unsafe_member_on_second_pass",
+			wantErr: "unsafe",
+		},
+		{
+			ctx:      ctx,
+			manifest: &Manifest{FilesArchive: "unmatched_files.tar.zst", Artifacts: map[string]string{"unmatched_files.tar.zst": "deadbeef1"}},
+			stream: bytes.NewReader(makeCustomTarBytes(t, []customTarEntry{
+				{header: &tar.Header{Name: "nested_dir", Typeflag: tar.TypeDir, Mode: 0o750}},
+			})),
+			name:    "files_archive_not_verified",
+			wantErr: "was not verified",
+		},
+		{
+			ctx:      ctx,
+			manifest: &Manifest{HostFilesArchive: "unmatched_host.tar.zst", Artifacts: map[string]string{"unmatched_host.tar.zst": "deadbeef2"}},
+			stream:   bytes.NewReader(nil),
+			name:     "host_archive_not_verified",
+			wantErr:  "was not verified",
+		},
+	}
+	for _, tc := range innerCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := engine.verifyInnerArchivesFromTar(tc.ctx, tc.stream, tc.manifest, ContainerLimits{MaxBytes: 1 << 20}); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestVerifyContainerSeekError(t *testing.T) {
+	origSeek := fileSeekFn
+	fileSeekFn = func(*os.File, int64, int) (int64, error) {
+		return 0, errors.New("seek unsupported")
+	}
+	t.Cleanup(func() {
+		fileSeekFn = origSeek
+	})
+
+	validFilesTar := makeDefaultFakeTarBytes()
+	tarPath := buildDeepVerifyContainer(t, "seek_files.tar.zst", "", validFilesTar, nil, int64(len(validFilesTar)), 0)
+	engine := NewEngine(&fakeArchiveRunner{})
+	if _, err := engine.VerifyContainer(context.Background(), tarPath); err == nil || !strings.Contains(err.Error(), "rewind container") {
+		t.Fatalf("expected rewind container error, got %v", err)
 	}
 }

@@ -16,10 +16,27 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 )
 
+func defaultFileSeek(f *os.File, offset int64, whence int) (int64, error) {
+	pos, err := f.Seek(offset, whence)
+	if err != nil {
+		return 0, fmt.Errorf("seek archive file %q: %w", f.Name(), err)
+	}
+	return pos, nil
+}
+
+func defaultRootLink(r *os.Root, oldname, newname string) error {
+	if err := r.Link(oldname, newname); err != nil {
+		return fmt.Errorf("create hardlink %q -> %q: %w", newname, oldname, err)
+	}
+	return nil
+}
+
 var (
 	currentEuid = os.Geteuid
 	rootLchown  = (*os.Root).Lchown
 	rootMkdir   = (*os.Root).Mkdir
+	rootLinkFn  = defaultRootLink
+	fileSeekFn  = defaultFileSeek
 )
 
 type pendingDirMeta struct {
@@ -61,17 +78,51 @@ func (l *limitedByteReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// ExtractStackFilesCleanSlateWithLimits wipes stackDir contents and extracts filesTarZstPath under root confinement with a byte ceiling.
-func (e *Engine) ExtractStackFilesCleanSlateWithLimits(ctx context.Context, filesTarZstPath, stackDir string, maxBytes int64) error {
+// ValidateStackArchiveFile streams Pass 1 structural and security checks on an open compressed stack archive.
+func (e *Engine) ValidateStackArchiveFile(
+	ctx context.Context,
+	filesFile *os.File,
+	archiveLabel string,
+	maxBytes int64,
+) (StackTarStats, error) {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("context canceled before extracting stack files: %w", err)
+		return StackTarStats{}, fmt.Errorf("context canceled before validating stack archive: %w", err)
+	}
+	if _, err := fileSeekFn(filesFile, 0, io.SeekStart); err != nil {
+		return StackTarStats{}, err
 	}
 
+	var stats StackTarStats
+	if err := e.streamDecompressTarReader(ctx, archiveLabel, filesFile, maxBytes, func(tr *tar.Reader) error {
+		var valErr error
+		stats, valErr = validateStackTarStream(ctx, tr)
+		return valErr
+	}); err != nil {
+		return StackTarStats{}, fmt.Errorf("pre-validate stack archive %q: %w", archiveLabel, err)
+	}
+	return stats, nil
+}
+
+// ExtractValidatedStackArchiveFile verifies capacity, wipes stackDir, and extracts a pre-validated open stack archive.
+func (e *Engine) ExtractValidatedStackArchiveFile(
+	ctx context.Context,
+	filesFile *os.File,
+	archiveLabel string,
+	stackDir string,
+	maxBytes int64,
+	stats StackTarStats,
+	opts CapacityOptions,
+) error {
 	cleanStackDir := filepath.Clean(stackDir)
 	if cleanStackDir == "" || cleanStackDir == string(filepath.Separator) || cleanStackDir == "." {
 		return fmt.Errorf("refusing clean-slate wipe on unsafe stack_dir %q", stackDir)
 	}
-
+	if err := CheckExtractCapacity(ctx, cleanStackDir, stats, opts); err != nil {
+		return err
+	}
+	if _, err := fileSeekFn(filesFile, 0, io.SeekStart); err != nil {
+		return err
+	}
 	if err := clearDirectoryContents(cleanStackDir); err != nil {
 		return err
 	}
@@ -84,28 +135,53 @@ func (e *Engine) ExtractStackFilesCleanSlateWithLimits(ctx context.Context, file
 		return fmt.Errorf("open stack_dir root %q: %w", cleanStackDir, err)
 	}
 
-	extractErr := e.streamDecompressTar(ctx, filesTarZstPath, maxBytes, func(tr *tar.Reader) error {
+	extractErr := e.streamDecompressTarReader(ctx, archiveLabel, filesFile, maxBytes, func(tr *tar.Reader) error {
 		return extractStackTarStream(ctx, tr, root)
 	})
 	return errors.Join(extractErr, root.Close())
+}
+
+// ExtractStackFilesCleanSlateWithLimits validates filesTarZstPath and capacity before wiping stackDir contents and extracting under root confinement.
+func (e *Engine) ExtractStackFilesCleanSlateWithLimits(ctx context.Context, filesTarZstPath, stackDir string, maxBytes int64) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("context canceled before extracting stack files: %w", err)
+	}
+
+	cleanStackDir := filepath.Clean(stackDir)
+	if cleanStackDir == "" || cleanStackDir == string(filepath.Separator) || cleanStackDir == "." {
+		return fmt.Errorf("refusing clean-slate wipe on unsafe stack_dir %q", stackDir)
+	}
+
+	inFile, err := os.Open(filepath.Clean(filesTarZstPath))
+	if err != nil {
+		return fmt.Errorf("open compressed archive %q: %w", filesTarZstPath, err)
+	}
+
+	stats, valErr := e.ValidateStackArchiveFile(ctx, inFile, filesTarZstPath, maxBytes)
+	if valErr != nil {
+		return errors.Join(valErr, archiveCloseFile(inFile))
+	}
+	extractErr := e.ExtractValidatedStackArchiveFile(ctx, inFile, filesTarZstPath, cleanStackDir, maxBytes, stats, CapacityOptions{AllowReclaim: true})
+	return errors.Join(extractErr, archiveCloseFile(inFile))
 }
 
 func effectiveStreamMaxBytes(maxBytes int64) int64 {
 	if maxBytes > 0 {
 		return maxBytes
 	}
-	return ContainerLimitsFromGB(0).MaxBytes
+	return ContainerLimitsFromConfig(0, 0).MaxUncompressedBytes
 }
 
-func (e *Engine) streamDecompressTar(ctx context.Context, tarZstPath string, maxBytes int64, consume func(*tar.Reader) error) error {
-	inFile, err := os.Open(filepath.Clean(tarZstPath))
-	if err != nil {
-		return fmt.Errorf("open compressed archive %q: %w", tarZstPath, err)
-	}
-
+func (e *Engine) streamDecompressTarReader(
+	ctx context.Context,
+	archiveLabel string,
+	src io.Reader,
+	maxBytes int64,
+	consume func(*tar.Reader) error,
+) error {
 	pr, pw, pipeErr := archivePipe()
 	if pipeErr != nil {
-		return errors.Join(fmt.Errorf("create decompress pipe: %w", pipeErr), archiveCloseFile(inFile))
+		return fmt.Errorf("create decompress pipe: %w", pipeErr)
 	}
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
@@ -116,11 +192,11 @@ func (e *Engine) streamDecompressTar(ctx context.Context, tarZstPath string, max
 		zstdErr := e.Runner.Run(streamCtx, &cmdexec.Spec{
 			Name:   cmdexec.BinZstd,
 			Args:   []string{"-dc"},
-			Stdin:  inFile,
+			Stdin:  src,
 			Stdout: pw,
 		})
 		if zstdErr != nil {
-			zstdErr = fmt.Errorf("decompress %q: %w", tarZstPath, zstdErr)
+			zstdErr = fmt.Errorf("decompress %q: %w", archiveLabel, zstdErr)
 		}
 		zstdDone <- errors.Join(zstdErr, archiveCloseFile(pw))
 	}()
@@ -137,16 +213,17 @@ func (e *Engine) streamDecompressTar(ctx context.Context, tarZstPath string, max
 	}
 	closePrErr := archiveCloseFile(pr)
 	zstdErr := <-zstdDone
-	closeInErr := archiveCloseFile(inFile)
 
 	if consumeErr != nil {
-		return errors.Join(consumeErr, closePrErr, closeInErr)
+		return errors.Join(consumeErr, closePrErr)
 	}
-	return errors.Join(zstdErr, closePrErr, closeInErr)
+	return errors.Join(zstdErr, closePrErr)
 }
 
 func extractStackTarStream(ctx context.Context, tr *tar.Reader, root *os.Root) error {
 	var dirs []pendingDirMeta
+	symlinks := make(map[string]string)
+
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("context canceled during stack extraction: %w", ctxErr)
@@ -165,14 +242,24 @@ func extractStackTarStream(ctx context.Context, tr *tar.Reader, root *os.Root) e
 		if pathErr != nil {
 			return pathErr
 		}
-		if err := extractStackEntry(root, hdr, tr, slashRel, &dirs); err != nil {
+		if err := extractStackEntry(root, hdr, tr, slashRel, &dirs, symlinks); err != nil {
 			return err
 		}
+	}
+	if err := validateArchiveSymlinkGraph(symlinks); err != nil {
+		return err
 	}
 	return applyPendingDirMetadata(root, dirs)
 }
 
-func extractStackEntry(root *os.Root, hdr *tar.Header, tr io.Reader, slashRel string, dirs *[]pendingDirMeta) error {
+func extractStackEntry(
+	root *os.Root,
+	hdr *tar.Header,
+	tr io.Reader,
+	slashRel string,
+	dirs *[]pendingDirMeta,
+	symlinks map[string]string,
+) error {
 	mode := os.FileMode(hdr.Mode & 0o777)
 	relOS := filepath.FromSlash(slashRel)
 
@@ -189,7 +276,7 @@ func extractStackEntry(root *os.Root, hdr *tar.Header, tr io.Reader, slashRel st
 		}
 		return writeRegularRootEntryNoFollow(root, relOS, tr, mode, hdr.Uid, hdr.Gid)
 	case tar.TypeSymlink:
-		if err := validateStackSymlinkTarget(slashRel, hdr.Linkname); err != nil {
+		if err := validateSymlinkSyntax(slashRel, hdr.Linkname); err != nil {
 			return err
 		}
 		if err := ensureParentDirNoSymlink(root, slashRel); err != nil {
@@ -198,10 +285,29 @@ func extractStackEntry(root *os.Root, hdr *tar.Header, tr io.Reader, slashRel st
 		if err := root.Symlink(hdr.Linkname, relOS); err != nil {
 			return fmt.Errorf("create symlink %q: %w", relOS, err)
 		}
+		symlinks[slashRel] = hdr.Linkname
 		return applyNumericOwner(root, relOS, hdr.Uid, hdr.Gid)
+	case tar.TypeLink:
+		return extractStackHardlink(root, slashRel, hdr.Linkname, relOS)
 	default:
 		return fmt.Errorf("unsupported stack tar entry type %q for %q", hdr.Typeflag, hdr.Name)
 	}
+}
+
+func extractStackHardlink(root *os.Root, slashRel, rawLinkname, relOS string) error {
+	targetRel, targetErr := sanitizeTarMemberPath(rawLinkname)
+	if targetErr != nil {
+		return fmt.Errorf("unsafe hardlink target %q for %q: %w", rawLinkname, slashRel, targetErr)
+	}
+	oldOS := filepath.FromSlash(targetRel)
+	targetInfo, statErr := archiveRootLstat(root, oldOS)
+	if statErr != nil || !targetInfo.Mode().IsRegular() {
+		return fmt.Errorf("hardlink target %q for %q is not a regular file", targetRel, slashRel)
+	}
+	if err := ensureParentDirNoSymlink(root, slashRel); err != nil {
+		return err
+	}
+	return rootLinkFn(root, oldOS, relOS)
 }
 
 func ensureParentDirNoSymlink(root *os.Root, slashRel string) error {
@@ -236,17 +342,6 @@ func ensureRootDirNoSymlink(root *os.Root, slashDir string) error {
 		if !info.IsDir() {
 			return fmt.Errorf("path component %q is not a directory", cur)
 		}
-	}
-	return nil
-}
-
-func validateStackSymlinkTarget(slashRel, linkname string) error {
-	if linkname == "" || strings.Contains(linkname, "\x00") || strings.HasPrefix(linkname, "/") {
-		return fmt.Errorf("unsafe symlink target %q for %q", linkname, slashRel)
-	}
-	resolved := path.Clean(path.Join(path.Dir(slashRel), filepath.ToSlash(linkname)))
-	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
-		return fmt.Errorf("symlink target %q for %q escapes stack directory", linkname, slashRel)
 	}
 	return nil
 }

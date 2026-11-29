@@ -141,6 +141,23 @@ func assertDriverRestoreWithLimit(
 	if err := engine.RestoreFromFileWithLimit(ctx, composeFile, dbCfg, outPath, 4); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
 		t.Fatalf("expected size limit error, got %v", err)
 	}
+	limitedOut := filepath.Join(filepath.Dir(outPath), dbCfg.ID+"_limited.sql.zst")
+	if _, dumpLimErr := engine.DumpToFileWithLimit(ctx, composeFile, dbCfg, 6, limitedOut, 4); dumpLimErr == nil || !strings.Contains(dumpLimErr.Error(), "exceeds maximum allowed uncompressed size") {
+		t.Fatalf("expected dump size limit error, got %v", dumpLimErr)
+	}
+	if _, statErr := os.Stat(limitedOut); !os.IsNotExist(statErr) {
+		t.Fatalf("expected over-limit dump %q to be removed, statErr=%v", limitedOut, statErr)
+	}
+	bw := &boundedDumpWriter{w: errWriter{}, limit: 16}
+	if _, bwErr := bw.Write([]byte("abc")); bwErr == nil || !strings.Contains(bwErr.Error(), "write database dump stream") {
+		t.Fatalf("expected boundedDumpWriter error, got %v", bwErr)
+	}
+}
+
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) {
+	return 0, errors.New("underlying dump pipe failure")
 }
 
 func TestDumpAndRestoreErrors(t *testing.T) {

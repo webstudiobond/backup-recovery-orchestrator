@@ -106,7 +106,8 @@ func (o *Orchestrator) backupSingleStack(ctx context.Context, out io.Writer, glo
 		return fmt.Errorf("create staging directory: %w", mkErr)
 	}
 
-	manifest, stageErr := o.stageStackBackup(ctx, reverseProxyStack, stack, stagingDir, backupNow, stamp)
+	maxUncompressedBytes := archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB()).MaxUncompressedBytes
+	manifest, stageErr := o.stageStackBackup(ctx, out, maxUncompressedBytes, reverseProxyStack, stack, stagingDir, backupNow, stamp)
 	if stageErr != nil {
 		rmErr := os.RemoveAll(stagingDir)
 		return errors.Join(stageErr, wrapRemoveErr(rmErr, stagingDir))
@@ -137,6 +138,8 @@ func (o *Orchestrator) backupSingleStack(ctx context.Context, out io.Writer, glo
 
 func (o *Orchestrator) stageStackBackup(
 	ctx context.Context,
+	out io.Writer,
+	maxUncompressedBytes int64,
 	reverseProxyStack *config.StackConfig,
 	stack *config.StackConfig,
 	stagingDir string,
@@ -147,7 +150,7 @@ func (o *Orchestrator) stageStackBackup(
 		return archive.Manifest{}, fmt.Errorf("run pre_dump hooks: %w", err)
 	}
 
-	manifestDBs, dbErr := o.dumpAllDatabases(ctx, stack, stagingDir, stamp)
+	manifestDBs, dbErr := o.dumpAllDatabases(ctx, stack, stagingDir, stamp, maxUncompressedBytes)
 	if dbErr != nil {
 		return archive.Manifest{}, dbErr
 	}
@@ -158,18 +161,21 @@ func (o *Orchestrator) stageStackBackup(
 
 	filesRel := archive.StackFilesArchiveName(stack.Name, stamp)
 	filesOut := filepath.Join(stagingDir, filesRel)
-	filesUncompressed, snapErr := o.snapshotAndArchiveFiles(ctx, stack, filesOut)
+	filesUncompressed, snapErr := o.snapshotAndArchiveFiles(ctx, out, stack, maxUncompressedBytes, filesOut)
 	if snapErr != nil {
 		return archive.Manifest{}, snapErr
 	}
 
 	hostRel := archive.StackHostFilesArchiveName(stack.Name, stamp)
 	hostOut := filepath.Join(stagingDir, hostRel)
-	hostRecords, hostUncompressed, hostErr := o.Archive.ArchiveHostFiles(ctx, stack.HostFiles, stack.ZstdLevel, hostOut)
+	hostRes, hostErr := o.Archive.ArchiveHostFilesWithLimits(ctx, stack.HostFiles, stack.ZstdLevel, hostOut, maxUncompressedBytes)
 	if hostErr != nil {
 		return archive.Manifest{}, fmt.Errorf("archive host_files: %w", hostErr)
 	}
-	if !hasPresentHostFiles(hostRecords) {
+	for _, warn := range hostRes.Warnings {
+		writeLine(out, fmt.Sprintf("[backup-warn] stack=%s %s", stack.Name, warn))
+	}
+	if !hasPresentHostFiles(hostRes.Records) {
 		hostRel = ""
 	}
 
@@ -186,11 +192,11 @@ func (o *Orchestrator) stageStackBackup(
 		FilesArchive:               filesRel,
 		HostFilesArchive:           hostRel,
 		FilesUncompressedBytes:     filesUncompressed,
-		HostFilesUncompressedBytes: hostUncompressed,
+		HostFilesUncompressedBytes: hostRes.UncompressedBytes,
 		User:                       stack.User,
 		Databases:                  manifestDBs,
 		ReverseProxy:               stack.ReverseProxy,
-		HostFiles:                  hostRecords,
+		HostFiles:                  hostRes.Records,
 		DAC:                        stack.DAC,
 		RestoreSteps:               stack.RestoreSteps,
 	}, nil
@@ -205,7 +211,13 @@ func hasPresentHostFiles(records []archive.ManifestHostFile) bool {
 	return false
 }
 
-func (o *Orchestrator) dumpAllDatabases(ctx context.Context, stack *config.StackConfig, stagingDir, stamp string) ([]archive.ManifestDB, error) {
+func (o *Orchestrator) dumpAllDatabases(
+	ctx context.Context,
+	stack *config.StackConfig,
+	stagingDir string,
+	stamp string,
+	maxUncompressedBytes int64,
+) ([]archive.ManifestDB, error) {
 	if len(stack.Databases) == 0 {
 		return nil, nil
 	}
@@ -215,7 +227,7 @@ func (o *Orchestrator) dumpAllDatabases(ctx context.Context, stack *config.Stack
 		db := &stack.Databases[idx]
 		relArtifact := archive.StackDBArchiveName(stack.Name, db.ID, stamp, len(stack.Databases))
 		outPath := filepath.Join(stagingDir, relArtifact)
-		uncompressedBytes, err := o.Database.DumpToFile(ctx, stack.ComposeFile, db, stack.ZstdLevel, outPath)
+		uncompressedBytes, err := o.Database.DumpToFileWithLimit(ctx, stack.ComposeFile, db, stack.ZstdLevel, outPath, maxUncompressedBytes)
 		if err != nil {
 			return nil, fmt.Errorf("dump database %q: %w", db.ID, err)
 		}
@@ -234,7 +246,13 @@ func (o *Orchestrator) dumpAllDatabases(ctx context.Context, stack *config.Stack
 	return manifestDBs, nil
 }
 
-func (o *Orchestrator) snapshotAndArchiveFiles(ctx context.Context, stack *config.StackConfig, filesOut string) (filesUncompressed int64, err error) {
+func (o *Orchestrator) snapshotAndArchiveFiles(
+	ctx context.Context,
+	out io.Writer,
+	stack *config.StackConfig,
+	maxUncompressedBytes int64,
+	filesOut string,
+) (filesUncompressed int64, err error) {
 	if createErr := o.LVM.CreateSnapshot(ctx, &stack.LVM); createErr != nil {
 		return 0, fmt.Errorf("create snapshot: %w", createErr)
 	}
@@ -248,11 +266,14 @@ func (o *Orchestrator) snapshotAndArchiveFiles(ctx context.Context, stack *confi
 		return 0, fmt.Errorf("run post_snapshot hooks: %w", hookErr)
 	}
 
-	filesUncompressed, archErr := o.Archive.ArchiveStackFiles(ctx, stack.LVM.MountPoint, stack.StackDir, &stack.Files, stack.ZstdLevel, filesOut)
+	res, archErr := o.Archive.ArchiveStackFilesWithLimits(ctx, stack.LVM.MountPoint, stack.StackDir, &stack.Files, stack.ZstdLevel, filesOut, maxUncompressedBytes)
 	if archErr != nil {
 		return 0, fmt.Errorf("archive snapshot files: %w", archErr)
 	}
-	return filesUncompressed, nil
+	for _, warn := range res.Warnings {
+		writeLine(out, fmt.Sprintf("[backup-warn] stack=%s %s", stack.Name, warn))
+	}
+	return res.UncompressedBytes, nil
 }
 
 func printBackupDryRun(out io.Writer, bundle *config.Bundle, targets []config.StackConfig, noSync bool) {

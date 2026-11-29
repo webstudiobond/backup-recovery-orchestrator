@@ -1,12 +1,15 @@
 package archive
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
@@ -125,37 +128,95 @@ func TestArchiveStackFiles(t *testing.T) {
 		ExcludesFile: "/etc/bro/rules/app-excludes.conf",
 		Excludes:     []string{"*.tmp", "cache/*"},
 	}
-	filesBytes, err := engine.ArchiveStackFiles(ctx, snapMount, "/home/site1", &filesCfg, 9, filesOut)
+	res, err := engine.ArchiveStackFiles(ctx, snapMount, "/home/site1", &filesCfg, 9, filesOut)
 	if err != nil {
 		t.Fatalf("ArchiveStackFiles error: %v", err)
 	}
-	if filesBytes != int64(len("raw-tar-payload")) {
-		t.Fatalf("ArchiveStackFiles bytes = %d, want %d", filesBytes, len("raw-tar-payload"))
+	outBytes, readErr := readFileInDir(t, filepath.Dir(filesOut), filepath.Base(filesOut))
+	if readErr != nil {
+		t.Fatalf("read filesOut: %v", readErr)
+	}
+	if res.UncompressedBytes <= 0 || res.UncompressedBytes != int64(len(outBytes)) {
+		t.Fatalf("ArchiveStackFiles bytes = %d, want %d", res.UncompressedBytes, len(outBytes))
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("expected no warnings, got %+v", res.Warnings)
 	}
 
 	tarCall, ok := findRecordedCall(runner.calls, "tar")
 	if !ok || !slices.Contains(tarCall.args, "--") || !slices.Contains(tarCall.args, "--exclude=cache/*") {
 		t.Fatalf("expected tar -- --exclude=cache/* call, got %+v", runner.calls)
 	}
+	if slices.Contains(tarCall.args, "--hard-dereference") {
+		t.Fatalf("did not expect --hard-dereference flag in tar call, got %+v", tarCall.args)
+	}
 	if slices.Contains(tarCall.args, "--no-wildcards-match-slash") {
 		t.Fatalf("did not expect --no-wildcards-match-slash by default, got %+v", tarCall.args)
 	}
-	zstdCall, zstdOK := findRecordedCall(runner.calls, "zstd")
+	zstdCall, zstdOK := findRecordedCall(runner.calls, cmdexec.BinZstd)
 	if !zstdOK || !slices.Equal(zstdCall.args, []string{"-9", "-q"}) {
 		t.Fatalf("expected zstd -9 -q call, got %+v", runner.calls)
 	}
+}
 
-	runner.calls = nil
+func TestArchiveStackFilesNoWildcardsMatchSlash(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	snapMount := filepath.Join(root, "mnt_snap")
+	if err := os.MkdirAll(filepath.Join(snapMount, "site_slash"), 0o750); err != nil {
+		t.Fatalf("mkdir snap source: %v", err)
+	}
+	runner := &fakeArchiveRunner{}
+	engine := NewEngine(runner)
+	filesOut := filepath.Join(root, "stage", StackFilesArchiveName("site_slash", "2026-11-16_12-00-00"))
 	filesNoSlashCfg := config.FilesConfig{
 		NoWildcardsMatchSlash: true,
 		Excludes:              []string{"./tuwunel/data/*.sst"},
 	}
-	if _, err := engine.ArchiveStackFiles(ctx, snapMount, "/home/site1", &filesNoSlashCfg, 9, filesOut); err != nil {
+	if _, err := engine.ArchiveStackFiles(ctx, snapMount, "/home/site_slash", &filesNoSlashCfg, 9, filesOut); err != nil {
 		t.Fatalf("ArchiveStackFiles with no-wildcards-match-slash error: %v", err)
 	}
-	tarCall2, ok2 := findRecordedCall(runner.calls, "tar")
-	if !ok2 || !slices.Contains(tarCall2.args, "--no-wildcards-match-slash") {
+	tarCall, ok := findRecordedCall(runner.calls, "tar")
+	if !ok || !slices.Contains(tarCall.args, "--no-wildcards-match-slash") {
 		t.Fatalf("expected --no-wildcards-match-slash in tar call, got %+v", runner.calls)
+	}
+}
+
+func TestArchiveStackFilesSanitizerWarnings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	snapMount := filepath.Join(root, "mnt_snap")
+	if err := os.MkdirAll(filepath.Join(snapMount, "site2"), 0o750); err != nil {
+		t.Fatalf("mkdir snap source: %v", err)
+	}
+	filesOut := filepath.Join(root, "stage", StackFilesArchiveName("site2", "2026-11-16_12-00-00"))
+
+	fifoRunner := &fakeArchiveRunner{
+		tarPayload: makeCustomTarBytes(t, []customTarEntry{
+			{header: &tar.Header{Name: "warn_keep.txt", Typeflag: tar.TypeReg, Mode: 0o640, Size: 2, ModTime: time.Unix(1700000000, 0)}, body: []byte("ok")},
+			{header: &tar.Header{Name: "run.pipe", Typeflag: tar.TypeFifo, Mode: 0o600}},
+			{header: &tar.Header{Name: "bad_link", Typeflag: tar.TypeSymlink, Linkname: "/var/empty/shadow"}},
+		}),
+	}
+	warnEngine := NewEngine(fifoRunner)
+	warnRes, warnErr := warnEngine.ArchiveStackFilesWithLimits(ctx, snapMount, "/home/site2", &config.FilesConfig{}, 6, filesOut, 4096)
+	if warnErr != nil {
+		t.Fatalf("ArchiveStackFilesWithLimits error: %v", warnErr)
+	}
+	if len(warnRes.Warnings) != 2 {
+		t.Fatalf("expected 2 sanitizer warnings, got %+v", warnRes.Warnings)
+	}
+	sanitizedRaw, readSanErr := readFileInDir(t, filepath.Dir(filesOut), filepath.Base(filesOut))
+	if readSanErr != nil {
+		t.Fatalf("read sanitized archive: %v", readSanErr)
+	}
+	sanStats, valErr := validateStackTarStream(ctx, tar.NewReader(bytes.NewReader(sanitizedRaw)))
+	if valErr != nil || sanStats.Inodes != 1 {
+		t.Fatalf("expected sanitized tar stream with 1 entry, stats=%+v err=%v", sanStats, valErr)
 	}
 }
 
@@ -180,8 +241,9 @@ func TestArchiveHostFiles(t *testing.T) {
 	if hostErr != nil {
 		t.Fatalf("ArchiveHostFiles error: %v", hostErr)
 	}
-	if hostBytes != int64(len("raw-tar-payload")) {
-		t.Fatalf("ArchiveHostFiles bytes = %d, want %d", hostBytes, len("raw-tar-payload"))
+	wantHostBytes := int64(len(makeDefaultFakeTarBytes()))
+	if hostBytes != wantHostBytes {
+		t.Fatalf("ArchiveHostFiles bytes = %d, want %d", hostBytes, wantHostBytes)
 	}
 	if len(hostRecords) != 2 || !hostRecords[0].Present || hostRecords[1].Present {
 		t.Fatalf("unexpected host records: %+v", hostRecords)
@@ -504,10 +566,29 @@ func TestStreamTarToZstdFileErrors(t *testing.T) {
 				tc.setup()
 			}
 			engine := NewEngine(&fakeArchiveRunner{zstdErr: tc.zstdErr})
-			if _, err := engine.streamTarToZstdFile(context.Background(), []string{"-cpf", "-"}, 3, outPath); err == nil {
-				t.Fatalf("expected streamTarToZstdFile error for %s", tc.name)
+			if _, err := engine.streamSanitizedStackTarToZstdFile(context.Background(), root, []string{"-cpf", "-"}, 3, outPath, 1<<20); err == nil {
+				t.Fatalf("expected streamSanitizedStackTarToZstdFile error for %s", tc.name)
 			}
 		})
+	}
+
+	selfTarget := filepath.Join(root, "self_src.yaml")
+	if err := os.WriteFile(selfTarget, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write selfTarget: %v", err)
+	}
+	selfEngine := NewEngine(&fakeArchiveRunner{})
+	selfRes, selfErr := selfEngine.ArchiveSelfBackupFilesWithLimits(
+		context.Background(),
+		[]config.HostFileConfig{{Path: selfTarget}},
+		3,
+		filepath.Join(root, "self_out", "self.tar.zst"),
+		1<<20,
+	)
+	if selfErr != nil {
+		t.Fatalf("ArchiveSelfBackupFilesWithLimits failed: %v", selfErr)
+	}
+	if len(selfRes.Records) != 1 || !selfRes.Records[0].Present || selfRes.UncompressedBytes <= 0 {
+		t.Fatalf("unexpected ArchiveSelfBackupFilesWithLimits result: %+v", selfRes)
 	}
 
 	if _, err := defaultArchiveCreateFile(t.TempDir()); err == nil {

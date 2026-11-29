@@ -36,7 +36,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer, runner cmdex
 	case "dac":
 		return runDACCmd(ctx, args[1:], out, errOut, runner)
 	case "verify":
-		return runVerifyCmd(ctx, args[1:], out, errOut)
+		return runVerifyCmd(ctx, args[1:], out, errOut, runner)
 	case "config":
 		return runConfigCmd(ctx, args[1:], out, errOut)
 	default:

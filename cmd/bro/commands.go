@@ -231,7 +231,7 @@ func runDACCmd(ctx context.Context, args []string, out, errOut io.Writer, runner
 	return withExclusiveLock(ctx, bundle.Config().Global.LockFile, errOut, execFn)
 }
 
-func runVerifyCmd(ctx context.Context, args []string, out, errOut io.Writer) error {
+func runVerifyCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	cfgPath := fs.String("config", "", "optional path to global config.json (defaults to "+config.DefaultConfigPath+" if present)")
@@ -251,7 +251,7 @@ func runVerifyCmd(ctx context.Context, args []string, out, errOut io.Writer) err
 		return limErr
 	}
 
-	manifest, err := archive.VerifyContainerWithLimits(ctx, archivePath, limits)
+	manifest, err := archive.NewEngine(runner).VerifyContainerWithLimits(ctx, archivePath, limits)
 	if err != nil {
 		return fmt.Errorf("verify container: %w", err)
 	}
@@ -282,7 +282,7 @@ func resolveVerifyLimits(ctx context.Context, cfgPath string) (archive.Container
 	if err != nil {
 		return archive.ContainerLimits{}, fmt.Errorf("load configuration: %w", err)
 	}
-	return archive.ContainerLimitsFromGB(global.MaxArchiveGB), nil
+	return archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB()), nil
 }
 
 func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer) error {

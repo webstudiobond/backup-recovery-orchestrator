@@ -24,6 +24,9 @@ func validateGlobalConfig(cfg *config.GlobalConfig) (map[string]struct{}, error)
 	if cfg.MaxArchiveGB == 0 {
 		return nil, errors.New("max_archive_gb must be greater than zero")
 	}
+	if cfg.MaxUncompressedGB < cfg.MaxArchiveGB {
+		return nil, fmt.Errorf("max_uncompressed_gb (%d) must be greater than or equal to max_archive_gb (%d)", cfg.MaxUncompressedGB, cfg.MaxArchiveGB)
+	}
 	if err := validateZstdLevel(cfg.ZstdLevel); err != nil {
 		return nil, err
 	}

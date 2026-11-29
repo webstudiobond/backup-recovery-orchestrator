@@ -194,13 +194,13 @@ func TestBuildSelfBackupContainerErrors(t *testing.T) {
 	}
 	badGlobal := global
 	badGlobal.BackupRoot = fileAsRoot
-	if _, _, err := orch.buildSelfBackupContainer(context.Background(), &badGlobal, nil, now, stamp); err == nil || !strings.Contains(err.Error(), "create local selfbackup directory") {
+	if _, _, err := orch.buildSelfBackupContainer(context.Background(), io.Discard, &badGlobal, nil, now, stamp); err == nil || !strings.Contains(err.Error(), "create local selfbackup directory") {
 		t.Fatalf("expected create local directory error, got %v", err)
 	}
 
 	origRootMkdir := rootMkdir
 	rootMkdir = mockFailingRootMkdir
-	if _, _, err := orch.buildSelfBackupContainer(context.Background(), &global, nil, now, stamp); err == nil || !strings.Contains(err.Error(), "create selfbackup staging directory") {
+	if _, _, err := orch.buildSelfBackupContainer(context.Background(), io.Discard, &global, nil, now, stamp); err == nil || !strings.Contains(err.Error(), "create selfbackup staging directory") {
 		rootMkdir = origRootMkdir
 		t.Fatalf("expected create staging directory error, got %v", err)
 	}
@@ -209,8 +209,21 @@ func TestBuildSelfBackupContainerErrors(t *testing.T) {
 	badItems := []config.HostFileConfig{
 		{Path: filepath.Join(root, "nonexistent_file"), Optional: false},
 	}
-	if _, _, err := orch.buildSelfBackupContainer(context.Background(), &global, badItems, now, stamp); err == nil || !strings.Contains(err.Error(), "archive selfbackup paths") {
+	if _, _, err := orch.buildSelfBackupContainer(context.Background(), io.Discard, &global, badItems, now, stamp); err == nil || !strings.Contains(err.Error(), "archive selfbackup paths") {
 		t.Fatalf("expected archive selfbackup paths error, got %v", err)
+	}
+
+	brokenSelfSym := filepath.Join(root, "masked_unit.service")
+	if symErr := os.Symlink("/dev/null", brokenSelfSym); symErr != nil {
+		t.Fatalf("symlink brokenSelfSym: %v", symErr)
+	}
+	var selfWarnBuf bytes.Buffer
+	warnItems := []config.HostFileConfig{{Path: brokenSelfSym, Optional: true}}
+	if _, _, err := orch.buildSelfBackupContainer(context.Background(), &selfWarnBuf, &global, warnItems, now, "2026-11-16_15-00-01"); err != nil {
+		t.Fatalf("expected broken optional selfbackup symlink to succeed with warn, got %v", err)
+	}
+	if !strings.Contains(selfWarnBuf.String(), "[backup-warn]") {
+		t.Fatalf("expected [backup-warn] in selfbackup output, got %q", selfWarnBuf.String())
 	}
 
 	selfDir := filepath.Join(global.BackupRoot, config.ReservedSelfBackupName)
@@ -221,7 +234,7 @@ func TestBuildSelfBackupContainerErrors(t *testing.T) {
 	if err := os.MkdirAll(conflictArchive, 0o700); err != nil {
 		t.Fatalf("mkdir conflictArchive: %v", err)
 	}
-	if _, _, err := orch.buildSelfBackupContainer(context.Background(), &global, nil, now, stamp); err == nil {
+	if _, _, err := orch.buildSelfBackupContainer(context.Background(), io.Discard, &global, nil, now, stamp); err == nil {
 		t.Fatal("expected AssembleContainer error")
 	}
 }

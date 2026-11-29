@@ -7,17 +7,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestExtractHostFilesSecurityAndFiltering(t *testing.T) {
 	hostDir := t.TempDir()
-	origOpenHostRoot := openHostRoot
-	openHostRoot = func() (*os.Root, error) {
-		return os.OpenRoot(hostDir)
-	}
+	origHostBaseDir := hostExtractBaseDir
+	hostExtractBaseDir = hostDir
 	t.Cleanup(func() {
-		openHostRoot = origOpenHostRoot
+		hostExtractBaseDir = origHostBaseDir
 	})
 
 	tmp := t.TempDir()
@@ -66,14 +65,6 @@ func TestExtractHostFilesSecurityAndFiltering(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(hostDir, "etc", "ignored_dir")); !os.IsNotExist(err) {
 		t.Fatal("expected ignored_dir to be skipped")
-	}
-
-	hostFS, rootErr := defaultOpenHostRoot()
-	if rootErr != nil {
-		t.Fatalf("defaultOpenHostRoot error: %v", rootErr)
-	}
-	if closeErr := hostFS.Close(); closeErr != nil {
-		t.Fatalf("close defaultOpenHostRoot: %v", closeErr)
 	}
 }
 
@@ -141,9 +132,9 @@ func TestExtractHostFilesRejections(t *testing.T) {
 		},
 	}
 
-	origOpenHostRoot := openHostRoot
+	origHostBaseDir := hostExtractBaseDir
 	t.Cleanup(func() {
-		openHostRoot = origOpenHostRoot
+		hostExtractBaseDir = origHostBaseDir
 	})
 
 	for _, tt := range tests {
@@ -152,9 +143,7 @@ func TestExtractHostFilesRejections(t *testing.T) {
 			if tt.setupHost != nil {
 				tt.setupHost(t, hostDir)
 			}
-			openHostRoot = func() (*os.Root, error) {
-				return os.OpenRoot(hostDir)
-			}
+			hostExtractBaseDir = hostDir
 
 			payload := []byte("corrupt-host-tar")
 			if !tt.corrupt {
@@ -174,22 +163,12 @@ func TestExtractHostFilesRejections(t *testing.T) {
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := extractHostTarStream(canceledCtx, tar.NewReader(bytes.NewReader(nil)), nil, nil); err == nil {
+	if err := extractHostTarStream(canceledCtx, tar.NewReader(bytes.NewReader(nil)), t.TempDir(), nil); err == nil {
 		t.Fatal("expected canceled context error in extractHostTarStream")
 	}
 
 	t.Run("dir_lchown_error", func(t *testing.T) {
 		dirRoot := t.TempDir()
-		root, err := os.OpenRoot(dirRoot)
-		if err != nil {
-			t.Fatalf("open root: %v", err)
-		}
-		t.Cleanup(func() {
-			if closeErr := root.Close(); closeErr != nil {
-				t.Errorf("close root: %v", closeErr)
-			}
-		})
-
 		roBase := filepath.Join(dirRoot, "ro")
 		if err := os.MkdirAll(filepath.Join(roBase, "locked_dir"), 0o750); err != nil {
 			t.Fatalf("mkdir ro: %v", err)
@@ -207,8 +186,259 @@ func TestExtractHostFilesRejections(t *testing.T) {
 		}
 		allowed := map[string]struct{}{"ro/locked_dir": {}}
 		hdr := &tar.Header{Name: "ro/locked_dir", Typeflag: tar.TypeDir, Mode: 0o700, Uid: 1000, Gid: 1000}
-		if err := extractHostEntry(root, hdr, "ro/locked_dir", bytes.NewReader(nil), allowed); err == nil {
+		if err := extractHostEntry(dirRoot, hdr, "ro/locked_dir", bytes.NewReader(nil), allowed); err == nil {
 			t.Fatal("expected lchown error for allowed host dir")
 		}
 	})
+}
+
+func TestHostValidatedArchiveTwoPassAndErrors(t *testing.T) {
+	ctx := context.Background()
+
+	hostTempRoot := t.TempDir()
+	existingFile := filepath.Join(hostTempRoot, "etc", "existing_host_conf")
+	if err := os.MkdirAll(filepath.Dir(existingFile), 0o750); err != nil {
+		t.Fatalf("mkdir host temp root: %v", err)
+	}
+	if err := os.WriteFile(existingFile, []byte("original-content"), 0o600); err != nil {
+		t.Fatalf("write existing host file: %v", err)
+	}
+
+	origHostBaseDir := hostExtractBaseDir
+	hostExtractBaseDir = hostTempRoot
+	t.Cleanup(func() {
+		hostExtractBaseDir = origHostBaseDir
+	})
+
+	poisonAfterValidTar := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "etc/existing_host_conf", Typeflag: tar.TypeReg, Mode: 0o600, Size: 8}, body: []byte("mutated!")},
+		{header: &tar.Header{Name: "etc/poison_link", Typeflag: tar.TypeSymlink, Linkname: "/etc/gshadow"}},
+	})
+	archivePath := filepath.Join(t.TempDir(), "poison_host.tar.zst")
+	if err := os.WriteFile(archivePath, poisonAfterValidTar, 0o600); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	if err := engine.ExtractHostFilesWithLimits(ctx, archivePath, []string{"etc/existing_host_conf"}, 4096); err == nil || !strings.Contains(err.Error(), "pre-validate host_files") {
+		t.Fatalf("expected pre-validate host_files error, got %v", err)
+	}
+	gotBody, readErr := readFileInDir(t, filepath.Dir(existingFile), "existing_host_conf")
+	if readErr != nil || string(gotBody) != "original-content" {
+		t.Fatalf("expected host file to remain untouched on pass-1 rejection, got %q (err=%v)", gotBody, readErr)
+	}
+}
+
+func TestValidateAndExtractHostArchiveFileErrors(t *testing.T) {
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	archiveDir := t.TempDir()
+	archiveName := "host_err.tar.zst"
+	if err := os.WriteFile(filepath.Join(archiveDir, archiveName), makeDefaultFakeTarBytes(), 0o600); err != nil {
+		t.Fatalf("write dummy archive: %v", err)
+	}
+	archRoot, openRootErr := os.OpenRoot(archiveDir)
+	if openRootErr != nil {
+		t.Fatalf("open archive root: %v", openRootErr)
+	}
+	t.Cleanup(func() {
+		if cErr := archRoot.Close(); cErr != nil {
+			t.Errorf("close archive root: %v", cErr)
+		}
+	})
+	dummyFile, err := archRoot.Open(archiveName)
+	if err != nil {
+		t.Fatalf("open dummy host file: %v", err)
+	}
+	t.Cleanup(func() {
+		if cErr := dummyFile.Close(); cErr != nil {
+			t.Errorf("close dummyFile: %v", cErr)
+		}
+	})
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	if valErr := engine.ValidateHostArchiveFile(canceledCtx, dummyFile, "canceled.tar.zst", 4096); valErr == nil || !strings.Contains(valErr.Error(), "context canceled") {
+		t.Fatalf("expected canceled error, got %v", valErr)
+	}
+	if extErr := engine.ExtractValidatedHostArchiveFile(ctx, dummyFile, "empty_allow.tar.zst", nil, 4096); extErr != nil {
+		t.Fatalf("expected nil on empty allowed paths, got %v", extErr)
+	}
+	if extErr := engine.ExtractValidatedHostArchiveFile(ctx, dummyFile, "bad_allow.tar.zst", []string{"../escape"}, 4096); extErr == nil {
+		t.Fatal("expected unsafe allowed path error")
+	}
+
+	origSeek := fileSeekFn
+	fileSeekFn = func(*os.File, int64, int) (int64, error) {
+		return 0, errors.New("seek failed host")
+	}
+	t.Cleanup(func() {
+		fileSeekFn = origSeek
+	})
+
+	if valErr := engine.ValidateHostArchiveFile(ctx, dummyFile, "seek_val.tar.zst", 4096); valErr == nil || !strings.Contains(valErr.Error(), "seek failed host") {
+		t.Fatalf("expected seek error in ValidateHostArchiveFile, got %v", valErr)
+	}
+	if extErr := engine.ExtractValidatedHostArchiveFile(ctx, dummyFile, "seek_ext.tar.zst", []string{"etc/allow_seek_conf"}, 4096); extErr == nil || !strings.Contains(extErr.Error(), "seek failed host") {
+		t.Fatalf("expected seek error in ExtractValidatedHostArchiveFile, got %v", extErr)
+	}
+}
+
+func TestExtractHostFilesWithLimitsErrors(t *testing.T) {
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	archiveDir := t.TempDir()
+	archiveName := "host_limits_err.tar.zst"
+	if err := os.WriteFile(filepath.Join(archiveDir, archiveName), makeDefaultFakeTarBytes(), 0o600); err != nil {
+		t.Fatalf("write dummy archive: %v", err)
+	}
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	if err := engine.ExtractHostFilesWithLimits(canceledCtx, filepath.Join(archiveDir, archiveName), []string{"etc/canceled_host_conf"}, 4096); err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("expected canceled context error in ExtractHostFilesWithLimits, got %v", err)
+	}
+	if err := engine.ExtractHostFilesWithLimits(ctx, filepath.Join(archiveDir, "absent_host.tar.zst"), []string{"etc/absent_host_conf"}, 4096); err == nil || !strings.Contains(err.Error(), "open compressed host archive") {
+		t.Fatalf("expected open error in ExtractHostFilesWithLimits, got %v", err)
+	}
+}
+
+func TestExtractHostTarStreamDirectBranches(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	hostDir := t.TempDir()
+
+	if err := extractHostTarStream(ctx, tar.NewReader(strings.NewReader("bad-tar")), hostDir, nil); err == nil || !strings.Contains(err.Error(), "read host_files archive entry") {
+		t.Fatalf("expected tar read error in extractHostTarStream, got %v", err)
+	}
+
+	unsafeTar := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "../host_stream_escape", Typeflag: tar.TypeReg, Size: 1}, body: []byte("x")},
+	})
+	if err := extractHostTarStream(ctx, tar.NewReader(bytes.NewReader(unsafeTar)), hostDir, nil); err == nil || !strings.Contains(err.Error(), "host_stream_escape") {
+		t.Fatalf("expected unsafe path error in extractHostTarStream, got %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(hostDir, "stream_block_file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write stream_block_file: %v", err)
+	}
+	entryErrTar := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "stream_block_file/stream_child.conf", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, body: []byte("x")},
+	})
+	if err := extractHostTarStream(ctx, tar.NewReader(bytes.NewReader(entryErrTar)), hostDir, map[string]struct{}{"stream_block_file/stream_child.conf": {}}); err == nil || !strings.Contains(err.Error(), "create host parent directory") {
+		t.Fatalf("expected entry error propagation in extractHostTarStream, got %v", err)
+	}
+}
+
+func TestExtractHostEntryDirectBranches(t *testing.T) {
+	t.Parallel()
+
+	hostDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(hostDir, "entry_block_file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write entry_block_file: %v", err)
+	}
+	if err := extractHostEntry(hostDir, &tar.Header{Name: "etc/unlisted_dir", Typeflag: tar.TypeDir, Mode: 0o750}, "etc/unlisted_dir", bytes.NewReader(nil), map[string]struct{}{}); err != nil {
+		t.Fatalf("expected unlisted TypeDir to be skipped, got %v", err)
+	}
+	if err := extractHostEntry(hostDir, &tar.Header{Name: "entry_block_file/blocked_dir", Typeflag: tar.TypeDir, Mode: 0o750}, "entry_block_file/blocked_dir", bytes.NewReader(nil), map[string]struct{}{"entry_block_file/blocked_dir": {}}); err == nil || !strings.Contains(err.Error(), "create host directory") {
+		t.Fatalf("expected create host directory error, got %v", err)
+	}
+	if err := extractHostEntry(hostDir, &tar.Header{Name: "entry_block_file/sub.conf", Typeflag: tar.TypeReg, Mode: 0o600, Size: 1}, "entry_block_file/sub.conf", bytes.NewReader([]byte("x")), map[string]struct{}{"entry_block_file/sub.conf": {}}); err == nil || !strings.Contains(err.Error(), "create host parent directory") {
+		t.Fatalf("expected create host parent directory error, got %v", err)
+	}
+	if err := extractHostEntry(hostDir, &tar.Header{Name: "etc/sym_unsupported", Typeflag: tar.TypeSymlink, Linkname: "target"}, "etc/sym_unsupported", bytes.NewReader(nil), nil); err == nil || !strings.Contains(err.Error(), "unsupported host tar entry type") {
+		t.Fatalf("expected unsupported host tar entry type error, got %v", err)
+	}
+}
+
+func TestExtractHostFilesOSParentSymlinksAndLeafNoFollow(t *testing.T) {
+	hostDir := t.TempDir()
+	origHostBaseDir := hostExtractBaseDir
+	hostExtractBaseDir = hostDir
+	t.Cleanup(func() {
+		hostExtractBaseDir = origHostBaseDir
+	})
+
+	if err := os.MkdirAll(filepath.Join(hostDir, "usr", "lib"), 0o750); err != nil {
+		t.Fatalf("mkdir usr/lib: %v", err)
+	}
+	if err := os.Symlink("usr/lib", filepath.Join(hostDir, "lib")); err != nil {
+		t.Fatalf("symlink lib: %v", err)
+	}
+	absRunLock := filepath.Join(hostDir, "run", "lock")
+	if err := os.MkdirAll(absRunLock, 0o750); err != nil {
+		t.Fatalf("mkdir run/lock: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostDir, "var"), 0o750); err != nil {
+		t.Fatalf("mkdir var: %v", err)
+	}
+	if err := os.Symlink(absRunLock, filepath.Join(hostDir, "var", "lock")); err != nil {
+		t.Fatalf("symlink var/lock: %v", err)
+	}
+
+	rawTar := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "lib/systemd/custom_dir", Typeflag: tar.TypeDir, Mode: 0o750}},
+		{header: &tar.Header{Name: "lib/systemd/system/custom.service", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4}, body: []byte("unit")},
+		{header: &tar.Header{Name: "var/lock/app.state", Typeflag: tar.TypeReg, Mode: 0o600, Size: 5}, body: []byte("state")},
+	})
+	archivePath := filepath.Join(t.TempDir(), "os_parent_symlinks.tar.zst")
+	if err := os.WriteFile(archivePath, rawTar, 0o600); err != nil {
+		t.Fatalf("write os_parent_symlinks tar: %v", err)
+	}
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	allowed := []string{"lib/systemd/custom_dir", "lib/systemd/system/custom.service", "var/lock/app.state"}
+	if err := engine.ExtractHostFilesWithLimits(context.Background(), archivePath, allowed, 4096); err != nil {
+		t.Fatalf("expected OS parent symlink extraction to succeed, got %v", err)
+	}
+
+	gotUnit, unitErr := readFileInDir(t, filepath.Join(hostDir, "usr", "lib", "systemd", "system"), "custom.service")
+	if unitErr != nil || string(gotUnit) != "unit" {
+		t.Fatalf("expected unit extracted via lib -> usr/lib symlink, got %q err=%v", string(gotUnit), unitErr)
+	}
+	gotState, stateErr := readFileInDir(t, absRunLock, "app.state")
+	if stateErr != nil || string(gotState) != "state" {
+		t.Fatalf("expected state extracted via var/lock -> run/lock symlink, got %q err=%v", string(gotState), stateErr)
+	}
+}
+
+func TestExtractHostFilesLeafSymlinkNoFollow(t *testing.T) {
+	t.Parallel()
+
+	hostDir := t.TempDir()
+	absRunLock := filepath.Join(hostDir, "run", "lock")
+	if err := os.MkdirAll(absRunLock, 0o750); err != nil {
+		t.Fatalf("mkdir run/lock: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostDir, "var"), 0o750); err != nil {
+		t.Fatalf("mkdir var: %v", err)
+	}
+	if err := os.Symlink(absRunLock, filepath.Join(hostDir, "var", "lock")); err != nil {
+		t.Fatalf("symlink var/lock: %v", err)
+	}
+
+	outsideTarget := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsideTarget, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write outsideTarget: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(absRunLock, "leaf_sym.txt")); err != nil {
+		t.Fatalf("symlink leaf_sym.txt: %v", err)
+	}
+	if err := os.Symlink(filepath.Dir(outsideTarget), filepath.Join(absRunLock, "leaf_sym_dir")); err != nil {
+		t.Fatalf("symlink leaf_sym_dir: %v", err)
+	}
+
+	if err := extractHostEntry(hostDir, &tar.Header{Name: "var/lock/leaf_sym.txt", Typeflag: tar.TypeReg, Mode: 0o600, Size: 3}, "var/lock/leaf_sym.txt", bytes.NewReader([]byte("pwn")), map[string]struct{}{"var/lock/leaf_sym.txt": {}}); err == nil {
+		t.Fatal("expected O_NOFOLLOW rejection on leaf symlink file")
+	}
+	if err := extractHostEntry(hostDir, &tar.Header{Name: "var/lock/leaf_sym_dir", Typeflag: tar.TypeDir, Mode: 0o750}, "var/lock/leaf_sym_dir", bytes.NewReader(nil), map[string]struct{}{"var/lock/leaf_sym_dir": {}}); err == nil || !strings.Contains(err.Error(), "refusing symlink directory component") {
+		t.Fatalf("expected leaf symlink directory rejection, got %v", err)
+	}
+	if body, err := readFileInDir(t, filepath.Dir(outsideTarget), "outside.txt"); err != nil || string(body) != "untouched" {
+		t.Fatalf("expected outside target untouched, got %q err=%v", string(body), err)
+	}
 }

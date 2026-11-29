@@ -65,7 +65,7 @@ func (o *Orchestrator) SelfBackup(ctx context.Context, bundle *validator.Bundle,
 		nowFn = defaultOrchestratorNow
 	}
 	backupNow, stamp := resolveBackupTime(nowFn(), rawBundle.Global.Timezone)
-	targetTarPath, localDir, packErr := o.buildSelfBackupContainer(ctx, &rawBundle.Global, items, backupNow, stamp)
+	targetTarPath, localDir, packErr := o.buildSelfBackupContainer(ctx, out, &rawBundle.Global, items, backupNow, stamp)
 	if packErr != nil {
 		return packErr
 	}
@@ -94,6 +94,7 @@ func (o *Orchestrator) SelfBackup(ctx context.Context, bundle *validator.Bundle,
 
 func (o *Orchestrator) buildSelfBackupContainer(
 	ctx context.Context,
+	out io.Writer,
 	global *config.GlobalConfig,
 	items []config.HostFileConfig,
 	backupNow time.Time,
@@ -111,10 +112,14 @@ func (o *Orchestrator) buildSelfBackupContainer(
 
 	hostRel := archive.StackHostFilesArchiveName(config.ReservedSelfBackupName, stamp)
 	hostOut := filepath.Join(stagingDir, hostRel)
-	records, hostUncompressed, archErr := o.Archive.ArchiveHostFiles(ctx, items, global.ZstdLevel, hostOut)
+	maxUncompressed := archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB()).MaxUncompressedBytes
+	hostRes, archErr := o.Archive.ArchiveSelfBackupFilesWithLimits(ctx, items, global.ZstdLevel, hostOut, maxUncompressed)
 	if archErr != nil {
 		rmErr := os.RemoveAll(stagingDir)
 		return "", "", errors.Join(fmt.Errorf("archive selfbackup paths: %w", archErr), wrapRemoveErr(rmErr, stagingDir))
+	}
+	for _, warn := range hostRes.Warnings {
+		writeLine(out, fmt.Sprintf("[backup-warn] stack=%s %s", config.ReservedSelfBackupName, warn))
 	}
 
 	manifest := archive.Manifest{
@@ -123,8 +128,8 @@ func (o *Orchestrator) buildSelfBackupContainer(
 		CreatedAt:                  backupNow.Format(time.RFC3339),
 		StackName:                  config.ReservedSelfBackupName,
 		HostFilesArchive:           hostRel,
-		HostFilesUncompressedBytes: hostUncompressed,
-		HostFiles:                  records,
+		HostFilesUncompressedBytes: hostRes.UncompressedBytes,
+		HostFiles:                  hostRes.Records,
 	}
 
 	archiveName := fmt.Sprintf("%s_%s.tar", config.ReservedSelfBackupName, stamp)

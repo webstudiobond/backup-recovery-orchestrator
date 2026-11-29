@@ -200,6 +200,64 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
 	}
 }
 
+func TestMaxUncompressedGBDefaultsAndExplicit(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cases := []struct {
+		name             string
+		jsonBody         string
+		wantArchiveGB    uint64
+		wantUncompressed uint64
+	}{
+		{
+			name:             "omitted defaults to 200 when max_archive_gb is 100",
+			jsonBody:         `{"max_archive_gb": 100}`,
+			wantArchiveGB:    100,
+			wantUncompressed: DefaultMaxUncompressedGB,
+		},
+		{
+			name:             "omitted scales to large max_archive_gb",
+			jsonBody:         `{"max_archive_gb": 350}`,
+			wantArchiveGB:    350,
+			wantUncompressed: 350,
+		},
+		{
+			name:             "explicit max_uncompressed_gb preserved",
+			jsonBody:         `{"max_archive_gb": 50, "max_uncompressed_gb": 400}`,
+			wantArchiveGB:    50,
+			wantUncompressed: 400,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfgPath := filepath.Join(t.TempDir(), "global.json")
+			writeTestFile(t, cfgPath, tc.jsonBody)
+			got, err := LoadGlobal(ctx, cfgPath)
+			if err != nil {
+				t.Fatalf("LoadGlobal unexpected error: %v", err)
+			}
+			if got.MaxArchiveGB != tc.wantArchiveGB || got.MaxUncompressedGB != tc.wantUncompressed {
+				t.Fatalf("got (archive=%d, uncompressed=%d), want (%d, %d)", got.MaxArchiveGB, got.MaxUncompressedGB, tc.wantArchiveGB, tc.wantUncompressed)
+			}
+			if eff := got.EffectiveMaxUncompressedGB(); eff != tc.wantUncompressed {
+				t.Fatalf("EffectiveMaxUncompressedGB = %d, want %d", eff, tc.wantUncompressed)
+			}
+		})
+	}
+
+	var nilCfg *GlobalConfig
+	if got := nilCfg.EffectiveMaxUncompressedGB(); got != DefaultMaxUncompressedGB {
+		t.Fatalf("nil GlobalConfig EffectiveMaxUncompressedGB = %d, want %d", got, DefaultMaxUncompressedGB)
+	}
+	highArchiveOnly := &GlobalConfig{MaxArchiveGB: 320}
+	if got := highArchiveOnly.EffectiveMaxUncompressedGB(); got != 320 {
+		t.Fatalf("high MaxArchiveGB EffectiveMaxUncompressedGB = %d, want 320", got)
+	}
+}
+
 func TestLoadBundleContextCanceled(t *testing.T) {
 	t.Parallel()
 

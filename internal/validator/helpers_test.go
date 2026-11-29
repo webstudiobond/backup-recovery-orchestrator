@@ -20,11 +20,12 @@ func writeValidatorTestFile(t *testing.T, path, content string) {
 
 func validTestGlobalConfig() config.GlobalConfig {
 	return config.GlobalConfig{
-		BackupRoot:   "/var/backups",
-		LockFile:     "/var/run/bro.lock",
-		MaxArchiveGB: config.DefaultMaxArchiveGB,
-		ZstdLevel:    3,
-		Timezone:     config.TimezoneUTC,
+		BackupRoot:        "/var/backups",
+		LockFile:          "/var/run/bro.lock",
+		MaxArchiveGB:      config.DefaultMaxArchiveGB,
+		MaxUncompressedGB: config.DefaultMaxUncompressedGB,
+		ZstdLevel:         3,
+		Timezone:          config.TimezoneUTC,
 		LVM: config.LVMConfig{
 			VGName:       "vg_system",
 			LVName:       "lv_system",

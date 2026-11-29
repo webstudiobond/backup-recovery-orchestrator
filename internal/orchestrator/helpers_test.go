@@ -229,6 +229,7 @@ func buildTestBundle(t *testing.T, root, stackName string) config.Bundle {
 			BackupRoot:        filepath.Join(root, "backups"),
 			LockFile:          filepath.Join(root, "bro.lock"),
 			MaxArchiveGB:      config.DefaultMaxArchiveGB,
+			MaxUncompressedGB: config.DefaultMaxUncompressedGB,
 			MinFreeGB:         10,
 			ZstdLevel:         6,
 			Timezone:          config.TimezoneLocal,

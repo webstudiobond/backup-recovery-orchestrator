@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 )
 
@@ -405,14 +406,19 @@ func TestCheckRestoreFreeSpaceSeparateFS(t *testing.T) {
 	backupRoot := filepath.Join(root, "backups")
 	stackDir := filepath.Join(root, "home", "app")
 	customWork := filepath.Join(root, "home", ".bro-work")
-	defaultWork := backupWorkDir(backupRoot)
 
 	origSameFS := sameFilesystemFn
 	origStat := osStat
+	origReclaim := measureReclaimableFn
 	t.Cleanup(func() {
 		sameFilesystemFn = origSameFS
 		osStat = origStat
+		measureReclaimableFn = origReclaim
 	})
+
+	measureReclaimableFn = func(context.Context, string) (archive.StackTarStats, error) {
+		return archive.StackTarStats{}, nil
+	}
 
 	orch := New(&fakeOrchRunner{})
 	global := &config.GlobalConfig{
@@ -428,7 +434,8 @@ func TestCheckRestoreFreeSpaceSeparateFS(t *testing.T) {
 		}
 		return 10 << 30, nil
 	}
-	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 0); err == nil || !strings.Contains(err.Error(), "check free space for stack_dir") {
+
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 0, true); err == nil || !strings.Contains(err.Error(), "check free space for stack_dir") {
 		t.Fatalf("expected stack_dir free-space error, got %v", err)
 	}
 
@@ -438,31 +445,83 @@ func TestCheckRestoreFreeSpaceSeparateFS(t *testing.T) {
 		}
 		return 5 << 30, nil
 	}
-	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 4096); err == nil || !strings.Contains(err.Error(), "check free space for stack_dir") {
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 4096, true); err == nil || !strings.Contains(err.Error(), "check free space for stack_dir") {
 		t.Fatalf("expected stack_dir uncompressed free-space error, got %v", err)
 	}
+}
+
+func TestCheckRestoreFreeSpaceReclaimAndErrors(t *testing.T) {
+	root := t.TempDir()
+	archivePath := filepath.Join(root, "stack.tar")
+	if err := os.WriteFile(archivePath, make([]byte, 512), 0o600); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+
+	backupRoot := filepath.Join(root, "backups")
+	defaultWork := backupWorkDir(backupRoot)
+	customWork := filepath.Join(root, "restore-work")
+	stackDir := filepath.Join(root, "home", "app")
+
+	origSameFS := sameFilesystemFn
+	origStat := osStat
+	origReclaim := measureReclaimableFn
+	t.Cleanup(func() {
+		sameFilesystemFn = origSameFS
+		osStat = origStat
+		measureReclaimableFn = origReclaim
+	})
+
+	orch := New(&fakeOrchRunner{})
+	global := &config.GlobalConfig{
+		BackupRoot:     backupRoot,
+		RestoreWorkDir: customWork,
+		MinFreeGB:      15,
+	}
+
+	sameFilesystemFn = mockDifferentFS
+	orch.LVM.AvailBytesFn = func(path string) (uint64, error) {
+		if path == stackDir {
+			return 2048, nil
+		}
+		return 5 << 30, nil
+	}
+
+	measureReclaimableFn = func(context.Context, string) (archive.StackTarStats, error) {
+		return archive.StackTarStats{DiskBytes: 3000}, nil
+	}
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 4096, true); err != nil {
+		t.Fatalf("expected reclaimable stack_dir free-space check to pass, got %v", err)
+	}
+
+	measureReclaimableFn = func(context.Context, string) (archive.StackTarStats, error) {
+		return archive.StackTarStats{}, errors.New("reclaim walk error")
+	}
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 4096, true); err == nil || !strings.Contains(err.Error(), "measure reclaimable stack_dir usage") {
+		t.Fatalf("expected reclaimable walk error, got %v", err)
+	}
+	measureReclaimableFn = origReclaim
 
 	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
 		return 5 << 30, nil
 	}
-	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, defaultWork, stackDir, 0); err != nil {
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, defaultWork, stackDir, 0, false); err != nil {
 		t.Fatalf("expected small archive restore to succeed below min_free_gb, got %v", err)
 	}
 
 	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
 		return 512 << 20, nil
 	}
-	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, defaultWork, stackDir, 0); err == nil || !strings.Contains(err.Error(), "check free space for restore work directory") {
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, defaultWork, stackDir, 0, false); err == nil || !strings.Contains(err.Error(), "check free space for restore work directory") {
 		t.Fatalf("expected work directory buffer error, got %v", err)
 	}
 
 	zeroMinGlobal := &config.GlobalConfig{BackupRoot: backupRoot, MinFreeGB: 0}
-	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, archivePath, defaultWork, stackDir, 0); err != nil {
+	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, archivePath, defaultWork, stackDir, 0, false); err != nil {
 		t.Fatalf("expected zero min_free_gb restore to succeed without buffer, got %v", err)
 	}
 
 	osStat = mockFailingOSStat
-	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 0); err == nil || !strings.Contains(err.Error(), "stat archive") {
+	if err := orch.checkRestoreFreeSpace(context.Background(), global, archivePath, customWork, stackDir, 0, false); err == nil || !strings.Contains(err.Error(), "stat archive") {
 		t.Fatalf("expected stat archive error, got %v", err)
 	}
 }
@@ -480,35 +539,102 @@ func TestCheckRestoreFreeSpaceSharedFSAndHelpers(t *testing.T) {
 
 	origSameFS := sameFilesystemFn
 	origStat := osStat
+	origReclaim := measureReclaimableFn
 	t.Cleanup(func() {
 		sameFilesystemFn = origSameFS
 		osStat = origStat
+		measureReclaimableFn = origReclaim
 	})
 
 	orch := New(&fakeOrchRunner{})
 	zeroMinGlobal := &config.GlobalConfig{BackupRoot: backupRoot, MinFreeGB: 0}
 
 	sameFilesystemFn = mockSameFS
+	measureReclaimableFn = func(context.Context, string) (archive.StackTarStats, error) {
+		return archive.StackTarStats{}, nil
+	}
+	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
+		return 4096, nil
+	}
+	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, largeArchive, customWork, stackDir, 0, true); err == nil || !strings.Contains(err.Error(), "check free space for restore work directory") {
+		t.Fatalf("expected shared filesystem raw workRequired error, got %v", err)
+	}
+
 	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
 		return 12000, nil
 	}
-	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, largeArchive, customWork, stackDir, 0); err == nil || !strings.Contains(err.Error(), "check free space for shared restore filesystem") {
+	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, largeArchive, customWork, stackDir, 0, true); err == nil || !strings.Contains(err.Error(), "check free space for shared restore filesystem") {
 		t.Fatalf("expected shared filesystem error when free < 2*archive, got %v", err)
 	}
 
 	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
 		return 20000, nil
 	}
-	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, largeArchive, customWork, stackDir, 0); err != nil {
+	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, largeArchive, customWork, stackDir, 0, true); err != nil {
 		t.Fatalf("expected shared filesystem check to pass when free >= 2*archive, got %v", err)
 	}
 
+	if got := postUnpackReserveBytes(&config.GlobalConfig{BackupRoot: backupRoot, MinFreeGB: 15}, stackDir); got != restoreWorkBufferByte {
+		t.Fatalf("expected postUnpackReserveBytes=%d on shared default work FS, got %d", restoreWorkBufferByte, got)
+	}
+	if got := postUnpackReserveBytes(zeroMinGlobal, stackDir); got != 0 {
+		t.Fatalf("expected postUnpackReserveBytes=0 when MinFreeGB=0, got %d", got)
+	}
+
 	osStat = mockMaxInt64FileStat
+	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
+		return math.MaxUint64, nil
+	}
 	overflowGlobal := &config.GlobalConfig{BackupRoot: backupRoot, MinFreeGB: 15}
-	if err := orch.checkRestoreFreeSpace(context.Background(), overflowGlobal, largeArchive, backupWorkDir(backupRoot), stackDir, 0); err == nil || !strings.Contains(err.Error(), "overflows uint64") {
+	if err := orch.checkRestoreFreeSpace(context.Background(), overflowGlobal, largeArchive, backupWorkDir(backupRoot), stackDir, 0, true); err == nil || !strings.Contains(err.Error(), "overflows uint64") {
 		t.Fatalf("expected combined uint64 overflow error, got %v", err)
 	}
 	osStat = origStat
+}
+
+func TestCheckRestoreFreeSpacePartialWithoutExtractFiles(t *testing.T) {
+	root := t.TempDir()
+	archivePath := filepath.Join(root, "partial.tar")
+	if err := os.WriteFile(archivePath, make([]byte, 8192), 0o600); err != nil {
+		t.Fatalf("write partial archive: %v", err)
+	}
+
+	backupRoot := filepath.Join(root, "backups")
+	stackDir := filepath.Join(root, "home", "app")
+	customWork := filepath.Join(root, "home", ".bro-work")
+	zeroMinGlobal := &config.GlobalConfig{BackupRoot: backupRoot, MinFreeGB: 0}
+
+	origSameFS := sameFilesystemFn
+	t.Cleanup(func() { sameFilesystemFn = origSameFS })
+
+	orch := New(&fakeOrchRunner{})
+	sameFilesystemFn = mockDifferentFS
+	orch.LVM.AvailBytesFn = func(path string) (uint64, error) {
+		if path == stackDir {
+			return 0, nil
+		}
+		return 8192, nil
+	}
+	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, archivePath, customWork, stackDir, 35<<30, false); err != nil {
+		t.Fatalf("expected partial restore without extract_files to ignore stack_dir size on separate FS, got %v", err)
+	}
+
+	sameFilesystemFn = mockSameFS
+	orch.LVM.AvailBytesFn = func(string) (uint64, error) {
+		return 8192, nil
+	}
+	if err := orch.checkRestoreFreeSpace(context.Background(), zeroMinGlobal, archivePath, customWork, stackDir, 35<<30, false); err != nil {
+		t.Fatalf("expected partial restore without extract_files to require only workRequired on shared FS, got %v", err)
+	}
+}
+
+func TestDefaultSameFilesystemHelpers(t *testing.T) {
+	root := t.TempDir()
+	customWork := filepath.Join(root, "home", ".bro-work")
+	stackDir := filepath.Join(root, "home", "app")
+
+	origStat := osStat
+	t.Cleanup(func() { osStat = origStat })
 
 	if _, ok := addUint64Checked(math.MaxUint64, 1); ok {
 		t.Fatal("expected uint64 addition overflow detection")
@@ -522,6 +648,15 @@ func TestCheckRestoreFreeSpaceSharedFSAndHelpers(t *testing.T) {
 	osStat = mockFailingOSStat
 	if defaultSameFilesystem(customWork, stackDir) {
 		t.Fatal("expected defaultSameFilesystem to return false on stat failure")
+	}
+	osStat = func(name string) (fs.FileInfo, error) {
+		if name == filepath.Clean(customWork) {
+			return fakeWorkFileInfo{name: "custom", mode: fs.ModeDir, sys: &syscall.Stat_t{Dev: 1}}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if defaultSameFilesystem(customWork, stackDir) {
+		t.Fatal("expected defaultSameFilesystem to return false when second path stat fails")
 	}
 }
 

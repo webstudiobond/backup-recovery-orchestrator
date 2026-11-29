@@ -41,6 +41,11 @@ func TestValidateGlobalConfig(t *testing.T) {
 			wantErr: "max_archive_gb",
 		},
 		{
+			name:    "max_uncompressed_gb below max_archive_gb",
+			modify:  func(c *config.GlobalConfig) { c.MaxArchiveGB = 100; c.MaxUncompressedGB = 50 },
+			wantErr: "max_uncompressed_gb",
+		},
+		{
 			name:    "invalid zstd level in global",
 			modify:  func(c *config.GlobalConfig) { c.ZstdLevel = -1 },
 			wantErr: "zstd_level",

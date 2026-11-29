@@ -3,9 +3,7 @@ package archive
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,8 +30,8 @@ func NewEngine(runner cmdexec.Runner) *Engine {
 	}
 }
 
-// ArchiveStackFiles creates a zstd-compressed tar archive of stackDir from inside the LVM snapshot mount
-// and returns the uncompressed tar byte count.
+// ArchiveStackFiles creates a sanitized zstd-compressed tar archive of stackDir from inside the LVM snapshot mount
+// using default stream limits.
 func (e *Engine) ArchiveStackFiles(
 	ctx context.Context,
 	snapshotMount string,
@@ -41,18 +39,32 @@ func (e *Engine) ArchiveStackFiles(
 	filesCfg *config.FilesConfig,
 	zstdLevel int,
 	outPath string,
-) (int64, error) {
+) (StackArchiveResult, error) {
+	return e.ArchiveStackFilesWithLimits(ctx, snapshotMount, stackDir, filesCfg, zstdLevel, outPath, 0)
+}
+
+// ArchiveStackFilesWithLimits creates a sanitized zstd-compressed tar archive of stackDir from inside the LVM snapshot
+// mount under the provided uncompressed byte ceiling.
+func (e *Engine) ArchiveStackFilesWithLimits(
+	ctx context.Context,
+	snapshotMount string,
+	stackDir string,
+	filesCfg *config.FilesConfig,
+	zstdLevel int,
+	outPath string,
+	maxBytes int64,
+) (StackArchiveResult, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("context canceled before archiving stack files: %w", err)
+		return StackArchiveResult{}, fmt.Errorf("context canceled before archiving stack files: %w", err)
 	}
 
 	snapSourceDir := filepath.Join(filepath.Clean(snapshotMount), stackSnapshotSubpath(stackDir))
 	info, statErr := os.Stat(snapSourceDir)
 	if statErr != nil || !info.IsDir() {
-		return 0, fmt.Errorf("snapshot source directory %q not found: %w", snapSourceDir, statErr)
+		return StackArchiveResult{}, fmt.Errorf("snapshot source directory %q not found: %w", snapSourceDir, statErr)
 	}
 	if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o700); mkErr != nil {
-		return 0, fmt.Errorf("create archive staging directory: %w", mkErr)
+		return StackArchiveResult{}, fmt.Errorf("create archive staging directory: %w", mkErr)
 	}
 
 	args := make([]string, 0, 12+len(filesCfg.Excludes))
@@ -72,86 +84,61 @@ func (e *Engine) ArchiveStackFiles(
 	}
 	args = append(args, "-C", snapSourceDir, "--", ".")
 
-	n, runErr := e.streamTarToZstdFile(ctx, args, zstdLevel, outPath)
+	res, runErr := e.streamSanitizedStackTarToZstdFile(ctx, snapSourceDir, args, zstdLevel, outPath, maxBytes)
 	if runErr != nil {
-		return 0, fmt.Errorf("archive stack files from %q: %w", snapSourceDir, runErr)
+		return StackArchiveResult{}, fmt.Errorf("archive stack files from %q: %w", snapSourceDir, runErr)
 	}
-	return n, nil
+	return res, nil
 }
 
-// ArchiveHostFiles captures configured host paths outside stack_dir into outPath relative to root
-// and returns host metadata alongside the uncompressed tar byte count.
+// ArchiveHostFiles captures configured host paths outside stack_dir into outPath relative to root.
 func (e *Engine) ArchiveHostFiles(
 	ctx context.Context,
 	items []config.HostFileConfig,
 	zstdLevel int,
 	outPath string,
 ) ([]ManifestHostFile, int64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, 0, fmt.Errorf("context canceled before archiving host_files: %w", err)
+	res, err := e.ArchiveHostFilesWithLimits(ctx, items, zstdLevel, outPath, 0)
+	if err != nil {
+		return nil, 0, err
 	}
-	if len(items) == 0 {
-		return nil, 0, nil
-	}
+	return res.Records, res.UncompressedBytes, nil
+}
 
-	records := make([]ManifestHostFile, 0, len(items))
-	var existingRel []string
+// ArchiveHostFilesWithLimits captures strict host_files entries without symlinks under an uncompressed byte ceiling.
+func (e *Engine) ArchiveHostFilesWithLimits(
+	ctx context.Context,
+	items []config.HostFileConfig,
+	zstdLevel int,
+	outPath string,
+	maxBytes int64,
+) (HostArchiveResult, error) {
+	return e.archiveHostPaths(ctx, toHostFileConfigItems(items), zstdLevel, outPath, maxBytes, false)
+}
 
+// ArchiveSelfBackupFilesWithLimits captures bro self-backup host files under maxBytes, dereferencing symlinks to regular files.
+func (e *Engine) ArchiveSelfBackupFilesWithLimits(
+	ctx context.Context,
+	items []config.HostFileConfig,
+	zstdLevel int,
+	outPath string,
+	maxBytes int64,
+) (HostArchiveResult, error) {
+	return e.archiveHostPaths(ctx, toHostFileConfigItems(items), zstdLevel, outPath, maxBytes, true)
+}
+
+func toHostFileConfigItems(items []config.HostFileConfig) []HostFileConfigItem {
+	out := make([]HostFileConfigItem, 0, len(items))
 	for i := range items {
-		item := &items[i]
-		cleanPath := filepath.Clean(item.Path)
-		tarRel := strings.TrimPrefix(cleanPath, string(filepath.Separator))
-		if err := validateHostRelPath(cleanPath, tarRel); err != nil {
-			return nil, 0, err
-		}
-
-		rec := ManifestHostFile{
-			Path:     cleanPath,
-			TarPath:  tarRel,
-			Owner:    item.Owner,
-			DirMode:  item.DirMode,
-			FileMode: item.FileMode,
-			Optional: item.Optional,
-		}
-
-		if _, statErr := os.Lstat(cleanPath); statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) && item.Optional {
-				records = append(records, rec)
-				continue
-			}
-			return nil, 0, fmt.Errorf("stat host_file %q: %w", cleanPath, statErr)
-		}
-
-		rec.Present = true
-		records = append(records, rec)
-		existingRel = append(existingRel, tarRel)
+		out = append(out, HostFileConfigItem{
+			Path:     items[i].Path,
+			Owner:    items[i].Owner,
+			DirMode:  items[i].DirMode,
+			FileMode: items[i].FileMode,
+			Optional: items[i].Optional,
+		})
 	}
-
-	if len(existingRel) == 0 {
-		return records, 0, nil
-	}
-	if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o700); mkErr != nil {
-		return nil, 0, fmt.Errorf("create host_files archive directory: %w", mkErr)
-	}
-
-	args := make([]string, 0, 7+len(existingRel))
-	args = append(args, "-cpf", "-", "--numeric-owner", "-C", string(filepath.Separator), "--")
-	args = append(args, existingRel...)
-
-	n, runErr := e.streamTarToZstdFile(ctx, args, zstdLevel, outPath)
-	if runErr != nil {
-		return nil, 0, fmt.Errorf("archive host_files: %w", runErr)
-	}
-	return records, n, nil
-}
-
-type countingWriter struct {
-	n int64
-}
-
-func (w *countingWriter) Write(p []byte) (int, error) {
-	w.n += int64(len(p))
-	return len(p), nil
+	return out
 }
 
 func defaultArchiveCreateFile(path string) (*os.File, error) {
@@ -174,58 +161,6 @@ var (
 	archiveCreateFile = defaultArchiveCreateFile
 	archiveCloseFile  = defaultArchiveCloseFile
 )
-
-func (e *Engine) streamTarToZstdFile(ctx context.Context, tarArgs []string, zstdLevel int, outPath string) (int64, error) {
-	pr, pw, err := archivePipe()
-	if err != nil {
-		return 0, fmt.Errorf("create archive pipe: %w", err)
-	}
-
-	outFile, err := archiveCreateFile(outPath)
-	if err != nil {
-		return 0, errors.Join(err, archiveCloseFile(pr), archiveCloseFile(pw))
-	}
-
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
-
-	cw := &countingWriter{}
-	tarDone := make(chan error, 1)
-	go func() {
-		tarErr := e.Runner.Run(streamCtx, &cmdexec.Spec{
-			Name:   cmdexec.BinTar,
-			Args:   tarArgs,
-			Stdout: io.MultiWriter(pw, cw),
-		})
-		if tarErr != nil {
-			tarErr = fmt.Errorf("tar %s: %w", strings.Join(tarArgs, " "), tarErr)
-		}
-		tarDone <- errors.Join(tarErr, archiveCloseFile(pw))
-	}()
-
-	zstdErr := e.Runner.Run(streamCtx, &cmdexec.Spec{
-		Name:   cmdexec.BinZstd,
-		Args:   []string{fmt.Sprintf("-%d", zstdLevel), "-q"},
-		Stdin:  pr,
-		Stdout: outFile,
-	})
-	closePrErr := archiveCloseFile(pr)
-	if zstdErr != nil {
-		cancelStream()
-		zstdErr = fmt.Errorf("zstd -%d -q: %w", zstdLevel, zstdErr)
-	}
-
-	tarErr := <-tarDone
-	closeOutErr := archiveCloseFile(outFile)
-
-	if combinedErr := errors.Join(tarErr, zstdErr, closePrErr, closeOutErr); combinedErr != nil {
-		return 0, combinedErr
-	}
-	if err := ensureNonEmptyFile(outPath); err != nil {
-		return 0, err
-	}
-	return cw.n, nil
-}
 
 func validateHostRelPath(cleanPath, tarRel string) error {
 	if !filepath.IsAbs(cleanPath) || tarRel == "" || tarRel == "." || strings.HasPrefix(tarRel, "-") {

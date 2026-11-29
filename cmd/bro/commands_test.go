@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"os"
@@ -456,6 +457,7 @@ func TestVerifyCommand(t *testing.T) {
 	cfgPath := writeFixtureConfig(t, root)
 	tarPath := createTestArchive(ctx, t, root, "app-beta", "")
 	selfTarPath := createTestArchive(ctx, t, root, "self_backup", archive.SelfBackupKind)
+	poisonedTar := createPoisonedInnerArchive(ctx, t, root)
 
 	cases := []commandTestCase{
 		{
@@ -475,6 +477,11 @@ func TestVerifyCommand(t *testing.T) {
 		{
 			name:    "verify nonexistent archive",
 			args:    []string{"/no-archive.tar"},
+			wantErr: "verify container",
+		},
+		{
+			name:    "verify poisoned inner archive rejected",
+			args:    []string{poisonedTar},
 			wantErr: "verify container",
 		},
 		{
@@ -528,47 +535,52 @@ func TestVerifyCommand(t *testing.T) {
 	defaultCases := []struct {
 		setup   func()
 		wantErr string
+		args    []string
 	}{
 		{
 			setup: func() {
 				defaultVerifyConfigPath = cfgPath
 			},
+			args: []string{tarPath},
 		},
 		{
 			setup: func() {
 				defaultVerifyConfigPath = standaloneCfg
 			},
+			args: []string{tarPath},
 		},
 		{
 			setup: func() {
 				defaultVerifyConfigPath = badDefaultCfg
 			},
+			args:    []string{tarPath},
 			wantErr: "load configuration",
 		},
 		{
 			setup: func() {
 				osStat = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
 			},
+			args:    []string{tarPath},
 			wantErr: "stat default configuration",
+		},
+		{
+			setup: func() {
+				defaultVerifyConfigPath = filepath.Join(root, "absent-default.json")
+			},
+			args: []string{"--config=" + standaloneCfg, tarPath},
 		},
 	}
 	for _, tc := range defaultCases {
 		osStat = origOsStat
 		tc.setup()
 		var outBuf, errBuf strings.Builder
-		err := run(ctx, []string{"verify", tarPath}, &outBuf, &errBuf, fakeCLIRunner{})
+		err := run(ctx, append([]string{"verify"}, tc.args...), &outBuf, &errBuf, fakeCLIRunner{})
 		if tc.wantErr == "" && err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 			t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
 		}
-	}
-
-	defaultVerifyConfigPath = filepath.Join(root, "absent-default.json")
-	var outBuf, errBuf strings.Builder
-	if err := run(ctx, []string{"verify", "--config=" + standaloneCfg, tarPath}, &outBuf, &errBuf, fakeCLIRunner{}); err != nil {
-		t.Fatalf("expected explicit standalone config verify to succeed, got: %v", err)
 	}
 }
 
@@ -658,12 +670,33 @@ func TestConfigShowMarshalError(t *testing.T) {
 func createTestArchive(ctx context.Context, t *testing.T, root, stackName, kind string) string {
 	t.Helper()
 
+	return writeCustomTestContainer(ctx, t, root, stackName, kind, makeMinimalTarPayload(t, &tar.Header{
+		Name:     "app.txt",
+		Mode:     0o640,
+		Typeflag: tar.TypeReg,
+		Size:     5,
+	}, []byte("files")))
+}
+
+func createPoisonedInnerArchive(ctx context.Context, t *testing.T, root string) string {
+	t.Helper()
+
+	return writeCustomTestContainer(ctx, t, root, "app-poison", "", makeMinimalTarPayload(t, &tar.Header{
+		Name:     "escape_sym",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "/etc/passwd",
+	}, nil))
+}
+
+func writeCustomTestContainer(ctx context.Context, t *testing.T, root, stackName, kind string, filesPayload []byte) string {
+	t.Helper()
+
 	stageDir := filepath.Join(root, "stage-"+stackName)
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		t.Fatalf("mkdir stage: %v", err)
 	}
 	filesName := archive.StackFilesArchiveName(stackName, "2026-11-16_10-00-00")
-	if err := os.WriteFile(filepath.Join(stageDir, filesName), []byte("files"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, filesName), filesPayload, 0o600); err != nil {
 		t.Fatalf("write staged files: %v", err)
 	}
 	tarPath := filepath.Join(root, stackName+".tar")
@@ -680,4 +713,22 @@ func createTestArchive(ctx context.Context, t *testing.T, root, stackName, kind 
 		t.Fatalf("AssembleContainer error: %v", err)
 	}
 	return tarPath
+}
+
+func makeMinimalTarPayload(t *testing.T, hdr *tar.Header, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if len(body) > 0 {
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("write tar body: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	return buf.Bytes()
 }

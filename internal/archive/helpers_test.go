@@ -48,7 +48,7 @@ func (f *fakeArchiveRunner) Run(_ context.Context, spec *cmdexec.Spec) error {
 		if spec.Stdout != nil && !f.skipWrite && !f.writeEmpty {
 			payload := f.tarPayload
 			if payload == nil {
-				payload = []byte("raw-tar-payload")
+				payload = makeDefaultFakeTarBytes()
 			}
 			_, err := spec.Stdout.Write(payload)
 			return err
@@ -57,21 +57,32 @@ func (f *fakeArchiveRunner) Run(_ context.Context, spec *cmdexec.Spec) error {
 	}
 
 	if spec.Name == "zstd" {
-		if f.zstdErr != nil {
-			return f.zstdErr
-		}
-		if f.skipWrite || f.writeEmpty {
-			return nil
-		}
-		if spec.Stdin != nil && spec.Stdout != nil {
-			_, err := io.Copy(spec.Stdout, spec.Stdin)
-			return err
-		}
-		return nil
+		return f.runZstd(spec)
 	}
 
 	if f.runErr != nil {
 		return f.runErr
+	}
+	return nil
+}
+
+func (f *fakeArchiveRunner) runZstd(spec *cmdexec.Spec) error {
+	if f.zstdErr != nil {
+		return f.zstdErr
+	}
+	if f.skipWrite {
+		return nil
+	}
+	if f.writeEmpty {
+		if spec.Stdin != nil {
+			_, err := io.Copy(io.Discard, spec.Stdin)
+			return err
+		}
+		return nil
+	}
+	if spec.Stdin != nil && spec.Stdout != nil {
+		_, err := io.Copy(spec.Stdout, spec.Stdin)
+		return err
 	}
 	return nil
 }
@@ -213,6 +224,41 @@ func makeCustomTarBytes(t *testing.T, entries []customTarEntry) []byte {
 		t.Fatalf("close tar: %v", err)
 	}
 	return buf.Bytes()
+}
+
+func makeDefaultFakeTarBytes() []byte {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	body := []byte("raw-tar-payload")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "default_payload.txt",
+		Mode:     0o640,
+		Typeflag: tar.TypeReg,
+		Size:     int64(len(body)),
+	}); err != nil {
+		panic(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		panic(err)
+	}
+	if err := tw.Close(); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func readFileInDir(t *testing.T, dir, relName string) ([]byte, error) {
+	t.Helper()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := r.ReadFile(relName)
+	closeErr := r.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	return data, closeErr
 }
 
 type cancelAfterBytesReader struct {

@@ -41,9 +41,34 @@ type restoreExecutionContext struct {
 	global            *config.GlobalConfig
 	reverseProxyStack *config.StackConfig
 	out               io.Writer
+	filesFile         *os.File
+	hostFile          *os.File
 	unpackDir         string
-	reverseProxySel   reverseProxySelection
 	hostFiles         []string
+	reverseProxySel   reverseProxySelection
+	filesLimit        int64
+	hostLimit         int64
+	filesStats        archive.StackTarStats
+	reserveBytes      uint64
+}
+
+var checkExtractCapacityFn = archive.CheckExtractCapacity
+
+func (r *restoreExecutionContext) closeFiles() error {
+	var errs []error
+	if r.filesFile != nil {
+		if err := fileClose(r.filesFile); err != nil {
+			errs = append(errs, fmt.Errorf("close validated files archive: %w", err))
+		}
+		r.filesFile = nil
+	}
+	if r.hostFile != nil {
+		if err := fileClose(r.hostFile); err != nil {
+			errs = append(errs, fmt.Errorf("close validated host_files archive: %w", err))
+		}
+		r.hostFile = nil
+	}
+	return errors.Join(errs...)
 }
 
 // Restore verifies a single TAR backup container, checks UID/GID safety, and executes declarative restore_steps.
@@ -62,10 +87,10 @@ func (o *Orchestrator) Restore(ctx context.Context, bundle *validator.Bundle, op
 	global := &rawBundle.Global
 	reverseProxyStack := rawBundle.ReverseProxyStack()
 
-	limits := archive.ContainerLimitsFromGB(global.MaxArchiveGB)
-	manifest, verifyErr := archive.VerifyContainerWithLimits(ctx, opts.ArchivePath, limits)
+	limits := archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB())
+	manifest, verifyErr := o.verifyRestoreContainer(ctx, opts.ArchivePath, limits, opts.DryRun)
 	if verifyErr != nil {
-		return fmt.Errorf("verify archive %q: %w", opts.ArchivePath, verifyErr)
+		return verifyErr
 	}
 	if manifest.Kind == archive.SelfBackupKind {
 		return errors.New("self-backup archives are reference-only and cannot be restored via 'bro restore'")
@@ -99,7 +124,8 @@ func (o *Orchestrator) Restore(ctx context.Context, bundle *validator.Bundle, op
 		return nil
 	}
 
-	workDir, workErr := o.prepareRestoreWorkDir(ctx, global, opts.ArchivePath, manifest.StackDir, manifest.FilesUncompressedBytes)
+	willExtractFiles := hasRestoreAction(steps, config.RestoreActionExtractFiles)
+	workDir, workErr := o.prepareRestoreWorkDir(ctx, global, opts.ArchivePath, manifest.StackDir, manifest.FilesUncompressedBytes, willExtractFiles)
 	if workErr != nil {
 		return workErr
 	}
@@ -123,12 +149,34 @@ func (o *Orchestrator) Restore(ctx context.Context, bundle *validator.Bundle, op
 	return errors.Join(execErr, wrapRemoveErr(rmErr, unpackDir))
 }
 
+func (o *Orchestrator) verifyRestoreContainer(
+	ctx context.Context,
+	archivePath string,
+	limits archive.ContainerLimits,
+	dryRun bool,
+) (archive.Manifest, error) {
+	var (
+		manifest archive.Manifest
+		err      error
+	)
+	if dryRun {
+		manifest, err = o.Archive.VerifyContainerWithLimits(ctx, archivePath, limits)
+	} else {
+		manifest, err = archive.VerifyContainerWithLimits(ctx, archivePath, limits)
+	}
+	if err != nil {
+		return archive.Manifest{}, fmt.Errorf("verify archive %q: %w", archivePath, err)
+	}
+	return manifest, nil
+}
+
 func (o *Orchestrator) prepareRestoreWorkDir(
 	ctx context.Context,
 	global *config.GlobalConfig,
 	archivePath string,
 	stackDir string,
 	filesUncompressedBytes int64,
+	willExtractFiles bool,
 ) (string, error) {
 	workDir := resolveRestoreWorkDir(global)
 	if err := validateRestoreWorkDirSeparation(workDir, stackDir); err != nil {
@@ -137,10 +185,16 @@ func (o *Orchestrator) prepareRestoreWorkDir(
 	if err := pruneStaleWorkDirs(workDir); err != nil {
 		return "", fmt.Errorf("prepare restore work directory: %w", err)
 	}
-	if err := o.checkRestoreFreeSpace(ctx, global, archivePath, workDir, stackDir, filesUncompressedBytes); err != nil {
+	if err := o.checkRestoreFreeSpace(ctx, global, archivePath, workDir, stackDir, filesUncompressedBytes, willExtractFiles); err != nil {
 		return "", err
 	}
 	return workDir, nil
+}
+
+func hasRestoreAction(steps []config.RestoreStep, action string) bool {
+	return slices.ContainsFunc(steps, func(step config.RestoreStep) bool {
+		return step.Action == action
+	})
 }
 
 func (o *Orchestrator) runRestoreSequence(
@@ -148,18 +202,118 @@ func (o *Orchestrator) runRestoreSequence(
 	archivePath string,
 	rctx *restoreExecutionContext,
 	steps []config.RestoreStep,
-) error {
-	limits := archive.ContainerLimitsFromGB(rctx.global.MaxArchiveGB)
-	if err := archive.UnpackContainerWithLimits(ctx, archivePath, rctx.unpackDir, limits); err != nil {
-		return fmt.Errorf("unpack container %q: %w", archivePath, err)
+) (err error) {
+	limits := archive.ContainerLimitsFromConfig(rctx.global.MaxArchiveGB, rctx.global.EffectiveMaxUncompressedGB())
+	if unpackErr := archive.UnpackContainerWithLimits(ctx, archivePath, rctx.unpackDir, limits); unpackErr != nil {
+		return fmt.Errorf("unpack container %q: %w", archivePath, unpackErr)
+	}
+
+	defer func() {
+		if closeErr := rctx.closeFiles(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+
+	if prepErr := o.prepareValidatedRestorePayloads(ctx, rctx, limits, steps); prepErr != nil {
+		return prepErr
 	}
 
 	for idx := range steps {
 		step := &steps[idx]
 		writeLine(rctx.out, fmt.Sprintf("[restore %d/%d] action=%s", idx+1, len(steps), step.Action))
-		if err := o.executeRestoreStep(ctx, rctx, step); err != nil {
-			return fmt.Errorf("restore step[%d] (%s): %w", idx, step.Action, err)
+		if stepErr := o.executeRestoreStep(ctx, rctx, step); stepErr != nil {
+			return fmt.Errorf("restore step[%d] (%s): %w", idx, step.Action, stepErr)
 		}
+	}
+	return nil
+}
+
+func (o *Orchestrator) prepareValidatedRestorePayloads(
+	ctx context.Context,
+	rctx *restoreExecutionContext,
+	limits archive.ContainerLimits,
+	steps []config.RestoreStep,
+) error {
+	wantFiles := rctx.manifest.FilesArchive != ""
+	wantHost := rctx.manifest.HostFilesArchive != "" && len(rctx.hostFiles) > 0
+	if !wantFiles && !wantHost {
+		return nil
+	}
+
+	unpackRoot, openErr := osOpenRoot(filepath.Clean(rctx.unpackDir))
+	if openErr != nil {
+		return fmt.Errorf("open restore unpack directory %q: %w", rctx.unpackDir, openErr)
+	}
+
+	prepErr := o.openAndValidateInnerArchives(ctx, unpackRoot, rctx, limits, steps, wantFiles, wantHost)
+	return errors.Join(prepErr, rootClose(unpackRoot))
+}
+
+func (o *Orchestrator) openAndValidateInnerArchives(
+	ctx context.Context,
+	unpackRoot *os.Root,
+	rctx *restoreExecutionContext,
+	limits archive.ContainerLimits,
+	steps []config.RestoreStep,
+	wantFiles bool,
+	wantHost bool,
+) error {
+	if wantFiles {
+		if err := o.openAndValidateFilesArchive(ctx, unpackRoot, rctx, limits, steps); err != nil {
+			return err
+		}
+	}
+	if wantHost {
+		return o.openAndValidateHostArchive(ctx, unpackRoot, rctx, limits)
+	}
+	return nil
+}
+
+func (o *Orchestrator) openAndValidateFilesArchive(
+	ctx context.Context,
+	unpackRoot *os.Root,
+	rctx *restoreExecutionContext,
+	limits archive.ContainerLimits,
+	steps []config.RestoreStep,
+) error {
+	f, err := unpackRoot.Open(filepath.FromSlash(rctx.manifest.FilesArchive))
+	if err != nil {
+		return fmt.Errorf("open staged files archive %q: %w", rctx.manifest.FilesArchive, err)
+	}
+	rctx.filesFile = f
+	rctx.filesLimit = effectiveInnerExtractLimit(rctx.manifest.FilesUncompressedBytes, limits.MaxUncompressedBytes)
+	stats, valErr := o.Archive.ValidateStackArchiveFile(ctx, f, rctx.manifest.FilesArchive, rctx.filesLimit)
+	if valErr != nil {
+		return fmt.Errorf("pre-validate stack files: %w", valErr)
+	}
+	rctx.filesStats = stats
+	if !hasRestoreAction(steps, config.RestoreActionExtractFiles) {
+		return nil
+	}
+	rctx.reserveBytes = postUnpackReserveBytes(rctx.global, rctx.manifest.StackDir)
+	if capErr := checkExtractCapacityFn(ctx, rctx.manifest.StackDir, stats, archive.CapacityOptions{
+		AllowReclaim: true,
+		ReserveBytes: rctx.reserveBytes,
+	}); capErr != nil {
+		return fmt.Errorf("pre-check stack extract capacity: %w", capErr)
+	}
+	return nil
+}
+
+func (o *Orchestrator) openAndValidateHostArchive(
+	ctx context.Context,
+	unpackRoot *os.Root,
+	rctx *restoreExecutionContext,
+	limits archive.ContainerLimits,
+) error {
+	hf, err := unpackRoot.Open(filepath.FromSlash(rctx.manifest.HostFilesArchive))
+	if err != nil {
+		return fmt.Errorf("open staged host_files archive %q: %w", rctx.manifest.HostFilesArchive, err)
+	}
+	rctx.hostFile = hf
+	rctx.hostLimit = effectiveInnerExtractLimit(rctx.manifest.HostFilesUncompressedBytes, limits.MaxUncompressedBytes)
+	if valErr := o.Archive.ValidateHostArchiveFile(ctx, hf, rctx.manifest.HostFilesArchive, rctx.hostLimit); valErr != nil {
+		return fmt.Errorf("pre-validate host_files: %w", valErr)
 	}
 	return nil
 }
@@ -180,8 +334,25 @@ func (o *Orchestrator) executeDataOrInfraStep(ctx context.Context, rctx *restore
 		if rctx.manifest.FilesArchive == "" {
 			return true, errors.New("manifest missing files_archive")
 		}
+		if rctx.filesFile != nil {
+			if err := o.Archive.ExtractValidatedStackArchiveFile(
+				ctx,
+				rctx.filesFile,
+				rctx.manifest.FilesArchive,
+				rctx.manifest.StackDir,
+				rctx.filesLimit,
+				rctx.filesStats,
+				archive.CapacityOptions{
+					AllowReclaim: true,
+					ReserveBytes: rctx.reserveBytes,
+				},
+			); err != nil {
+				return true, fmt.Errorf("extract stack files: %w", err)
+			}
+			return true, nil
+		}
 		filesTar := filepath.Join(rctx.unpackDir, rctx.manifest.FilesArchive)
-		limit := effectiveInnerExtractLimit(rctx.manifest.FilesUncompressedBytes, rctx.global)
+		limit := effectiveInnerExtractLimit(rctx.manifest.FilesUncompressedBytes, globalMaxUncompressedBytes(rctx.global))
 		if err := o.Archive.ExtractStackFilesCleanSlateWithLimits(ctx, filesTar, rctx.manifest.StackDir, limit); err != nil {
 			return true, fmt.Errorf("extract stack files: %w", err)
 		}
@@ -328,13 +499,16 @@ func validateReverseProxyRestorePrereqs(
 	return nil
 }
 
-func effectiveInnerExtractLimit(declaredBytes int64, global *config.GlobalConfig) int64 {
-	if declaredBytes > 0 {
+func globalMaxUncompressedBytes(global *config.GlobalConfig) int64 {
+	if global == nil {
+		return archive.ContainerLimitsFromConfig(0, 0).MaxUncompressedBytes
+	}
+	return archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB()).MaxUncompressedBytes
+}
+
+func effectiveInnerExtractLimit(declaredBytes, fallbackMax int64) int64 {
+	if declaredBytes > 0 && declaredBytes < fallbackMax {
 		return declaredBytes
 	}
-	var maxArchiveGB uint64
-	if global != nil {
-		maxArchiveGB = global.MaxArchiveGB
-	}
-	return archive.ContainerLimitsFromGB(maxArchiveGB).MaxBytes
+	return fallbackMax
 }

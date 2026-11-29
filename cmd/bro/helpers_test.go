@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -15,11 +17,32 @@ import (
 
 type fakeCLIRunner struct{}
 
+func writeFakeCLITar(w io.Writer) error {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	body := []byte("archive-content")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "etc/bro/config.yaml",
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Size:     int64(len(body)),
+	}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(body); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
 func (fakeCLIRunner) Run(_ context.Context, spec *cmdexec.Spec) error {
 	if spec.Name == "tar" {
 		if spec.Stdout != nil {
-			_, err := spec.Stdout.Write([]byte("archive-content"))
-			return err
+			return writeFakeCLITar(spec.Stdout)
 		}
 		for i := range spec.Args {
 			if strings.HasSuffix(spec.Args[i], ".tar") || strings.HasSuffix(spec.Args[i], ".tar.zst") {

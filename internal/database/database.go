@@ -68,13 +68,22 @@ var (
 	closeFile = defaultCloseFile
 )
 
-type countingWriter struct {
-	n int64
+type boundedDumpWriter struct {
+	w     io.Writer
+	n     int64
+	limit int64
 }
 
-func (w *countingWriter) Write(p []byte) (int, error) {
-	w.n += int64(len(p))
-	return len(p), nil
+func (w *boundedDumpWriter) Write(p []byte) (int, error) {
+	if w.limit > 0 && int64(len(p)) > w.limit-w.n {
+		return 0, fmt.Errorf("database dump exceeds maximum allowed uncompressed size of %d bytes", w.limit)
+	}
+	written, err := w.w.Write(p)
+	w.n += int64(written)
+	if err != nil {
+		return written, fmt.Errorf("write database dump stream: %w", err)
+	}
+	return written, nil
 }
 
 type limitedDumpReader struct {
@@ -113,12 +122,25 @@ func effectiveRestoreLimit(maxBytes int64) int64 {
 	if maxBytes > 0 {
 		return maxBytes
 	}
-	return int64(config.DefaultMaxArchiveGB) << 30
+	return int64(config.DefaultMaxUncompressedGB) << 30
 }
 
 // DumpToFile exports a database stream, compresses it on the fly with zstd into outPath,
 // and returns the uncompressed SQL dump byte count.
 func (e *Engine) DumpToFile(ctx context.Context, composeFile string, db *config.DatabaseConfig, zstdLevel int, outPath string) (int64, error) {
+	return e.DumpToFileWithLimit(ctx, composeFile, db, zstdLevel, outPath, 0)
+}
+
+// DumpToFileWithLimit exports a database stream up to maxBytes uncompressed, compresses it on the fly with zstd
+// into outPath, and returns the uncompressed SQL dump byte count.
+func (e *Engine) DumpToFileWithLimit(
+	ctx context.Context,
+	composeFile string,
+	db *config.DatabaseConfig,
+	zstdLevel int,
+	outPath string,
+	maxBytes int64,
+) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("context canceled before dumping database %q: %w", db.ID, err)
 	}
@@ -131,18 +153,27 @@ func (e *Engine) DumpToFile(ctx context.Context, composeFile string, db *config.
 		return 0, fmt.Errorf("create database dump file %q: %w", outPath, err)
 	}
 
+	dumpCtx, cancelDump := context.WithCancel(ctx)
+	defer cancelDump()
+
+	limit := effectiveRestoreLimit(maxBytes)
 	pr, pw := newPipe()
-	cw := &countingWriter{}
 	var (
-		dumpErr error
-		zstdErr error
-		wg      sync.WaitGroup
+		dumpErr      error
+		zstdErr      error
+		writtenBytes int64
+		wg           sync.WaitGroup
 	)
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		dumpErr = e.dumpStream(ctx, composeFile, db, io.MultiWriter(pw, cw))
+		bw := &boundedDumpWriter{w: pw, limit: limit}
+		dumpErr = e.dumpStream(dumpCtx, composeFile, db, bw)
+		writtenBytes = bw.n
+		if dumpErr != nil {
+			cancelDump()
+		}
 		if closeErr := pw.CloseWithError(dumpErr); closeErr != nil && dumpErr == nil {
 			dumpErr = closeErr
 		}
@@ -150,7 +181,7 @@ func (e *Engine) DumpToFile(ctx context.Context, composeFile string, db *config.
 
 	go func() {
 		defer wg.Done()
-		zstdErr = e.Runner.Run(ctx, &cmdexec.Spec{
+		zstdErr = e.Runner.Run(dumpCtx, &cmdexec.Spec{
 			Name:   cmdexec.BinZstd,
 			Args:   []string{fmt.Sprintf("-%d", zstdLevel), "-q"},
 			Stdin:  pr,
@@ -181,7 +212,7 @@ func (e *Engine) DumpToFile(ctx context.Context, composeFile string, db *config.
 	if info.Size() == 0 {
 		return 0, fmt.Errorf("database %q produced an empty dump archive %q", db.ID, outPath)
 	}
-	return cw.n, nil
+	return writtenBytes, nil
 }
 
 // RestoreFromFile decompresses a zstd database archive and streams it directly into the target container.

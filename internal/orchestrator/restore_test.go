@@ -1,8 +1,10 @@
 package orchestrator
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/dac"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/validator"
@@ -534,8 +537,20 @@ func TestExecuteDataMoveAndUnhandled(t *testing.T) {
 	if handled || errDefault != nil {
 		t.Fatalf("expected unhandled action returning false and nil err, got handled=%v err=%v", handled, errDefault)
 	}
-	if got := effectiveInnerExtractLimit(0, &config.GlobalConfig{MaxArchiveGB: 2}); got != 2<<30 {
+	if got := effectiveInnerExtractLimit(0, 2<<30); got != 2<<30 {
 		t.Fatalf("expected fallback limit 2 GiB, got %d", got)
+	}
+	if got := effectiveInnerExtractLimit(100, 2<<30); got != 100 {
+		t.Fatalf("expected declared limit 100, got %d", got)
+	}
+	if got := effectiveInnerExtractLimit(4<<30, 2<<30); got != 2<<30 {
+		t.Fatalf("expected clamped limit 2 GiB, got %d", got)
+	}
+	if got := globalMaxUncompressedBytes(nil); got <= 0 {
+		t.Fatalf("expected positive default globalMaxUncompressedBytes, got %d", got)
+	}
+	if got := globalMaxUncompressedBytes(&config.GlobalConfig{MaxArchiveGB: 2}); got != int64(config.DefaultMaxUncompressedGB)<<30 {
+		t.Fatalf("unexpected globalMaxUncompressedBytes: %d", got)
 	}
 }
 
@@ -677,4 +692,369 @@ func TestEffectiveAndFilterRestoreSteps(t *testing.T) {
 			t.Fatalf("%s: expected %d steps, got %d", tc.name, tc.wantCount, len(filtered))
 		}
 	}
+}
+
+func buildCustomRestoreContainer(t *testing.T, root, archiveFileName, stackName string, bundle *config.Bundle, filesBytes, hostBytes []byte, hostFiles []archive.ManifestHostFile) string {
+	t.Helper()
+
+	stagingDir := t.TempDir()
+	stack := &bundle.Stacks[0]
+	manifest := archive.Manifest{
+		SchemaVersion: archive.ManifestSchemaVersion,
+		CreatedAt:     "2026-11-16T15:00:00Z",
+		StackName:     stackName,
+		StackDir:      stack.StackDir,
+		ComposeFile:   filepath.Join(stack.StackDir, "docker-compose.yaml"),
+		User: config.UserConfig{
+			Name: stack.User.Name,
+			UID:  stack.User.UID,
+			GID:  stack.User.GID,
+		},
+		RestoreSteps: stack.RestoreSteps,
+		HostFiles:    hostFiles,
+	}
+	if filesBytes != nil {
+		manifest.FilesArchive = archive.StackFilesArchiveName(stackName, "2026-11-16_15-00-00")
+		manifest.FilesUncompressedBytes = int64(len(filesBytes))
+		if err := os.WriteFile(filepath.Join(stagingDir, manifest.FilesArchive), filesBytes, 0o600); err != nil {
+			t.Fatalf("write filesBytes: %v", err)
+		}
+	}
+	if hostBytes != nil {
+		manifest.HostFilesArchive = archive.StackHostFilesArchiveName(stackName, "2026-11-16_15-00-00")
+		manifest.HostFilesUncompressedBytes = int64(len(hostBytes))
+		if err := os.WriteFile(filepath.Join(stagingDir, manifest.HostFilesArchive), hostBytes, 0o600); err != nil {
+			t.Fatalf("write hostBytes: %v", err)
+		}
+	}
+
+	tarPath := filepath.Join(root, archiveFileName)
+	engine := archive.NewEngine(&fakeOrchRunner{})
+	if err := engine.AssembleContainer(context.Background(), &manifest, stagingDir, tarPath); err != nil {
+		t.Fatalf("AssembleContainer: %v", err)
+	}
+	return tarPath
+}
+
+func encodeSingleTarBytes(t *testing.T, hdr *tar.Header, body []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatalf("write header %q: %v", hdr.Name, err)
+	}
+	if len(body) > 0 {
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("write body %q: %v", hdr.Name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestRestorePreComposeDownRejectionAndSingleOpenPassCount(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-precheck"
+	bundle := buildTestBundle(t, root, stackName)
+	validated := mustValidateBundle(t, &bundle)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+
+	validFilesBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     "valid_stack_file.txt",
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Size:     4,
+	}, []byte("good"))
+	poisonFilesBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     "poison_hardlink",
+		Typeflag: tar.TypeLink,
+		Linkname: "missing_reg_target",
+	}, nil)
+	hostRelPath := strings.TrimPrefix(filepath.Clean(bundle.Stacks[0].HostFiles[0].Path), string(filepath.Separator))
+	validHostBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     hostRelPath,
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Size:     2,
+	}, []byte("hi"))
+	poisonHostBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     filepath.Join(filepath.Dir(hostRelPath), "bad_sym"),
+		Typeflag: tar.TypeSymlink,
+		Linkname: "/etc/shadow",
+	}, nil)
+	hostRecords := []archive.ManifestHostFile{{
+		Path:     bundle.Stacks[0].HostFiles[0].Path,
+		TarPath:  hostRelPath,
+		Owner:    bundle.Stacks[0].HostFiles[0].Owner,
+		FileMode: "0600",
+		Present:  true,
+	}}
+
+	poisonFilesTar := buildCustomRestoreContainer(t, root, "poison_files.tar", stackName, &bundle, poisonFilesBytes, nil, nil)
+	poisonHostTar := buildCustomRestoreContainer(t, root, "poison_host.tar", stackName, &bundle, validFilesBytes, poisonHostBytes, hostRecords)
+	validTar := buildCustomRestoreContainer(t, root, "valid_all.tar", stackName, &bundle, validFilesBytes, validHostBytes, hostRecords)
+
+	dryOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
+	if err := dryOrch.Restore(ctx, validated, &RestoreOptions{ArchivePath: poisonFilesTar, DryRun: true, Out: io.Discard}); err == nil || !strings.Contains(err.Error(), "verify inner files archive") {
+		t.Fatalf("expected dry-run deep verify failure on poisoned inner archive, got %v", err)
+	}
+
+	assertNoDockerCalls := func(r *fakeOrchRunner, stage string) {
+		t.Helper()
+		for _, call := range r.calls {
+			if call.name == cmdexec.BinDocker {
+				t.Fatalf("%s: expected 0 docker calls before validation passed, saw args %v", stage, call.args)
+			}
+		}
+	}
+
+	poisonRunner := &fakeOrchRunner{}
+	poisonOrch := newTestOrchestrator(poisonRunner, pPath, gPath, nil)
+	if err := poisonOrch.Restore(ctx, validated, &RestoreOptions{ArchivePath: poisonFilesTar, Out: io.Discard}); err == nil || !strings.Contains(err.Error(), "pre-validate stack files") {
+		t.Fatalf("expected pre-validate stack files error, got %v", err)
+	}
+	assertNoDockerCalls(poisonRunner, "poison_files")
+
+	poisonHostRunner := &fakeOrchRunner{}
+	poisonHostOrch := newTestOrchestrator(poisonHostRunner, pPath, gPath, nil)
+	if err := poisonHostOrch.Restore(ctx, validated, &RestoreOptions{
+		ArchivePath:   poisonHostTar,
+		HostFilesMode: RestoreModeAll,
+		Out:           io.Discard,
+	}); err == nil || !strings.Contains(err.Error(), "pre-validate host_files") {
+		t.Fatalf("expected pre-validate host_files error, got %v", err)
+	}
+	assertNoDockerCalls(poisonHostRunner, "poison_host")
+
+	origCheckCap := checkExtractCapacityFn
+	checkExtractCapacityFn = func(context.Context, string, archive.StackTarStats, archive.CapacityOptions) error {
+		return errors.New("insufficient disk capacity")
+	}
+	capRunner := &fakeOrchRunner{}
+	capOrch := newTestOrchestrator(capRunner, pPath, gPath, nil)
+	if err := capOrch.Restore(ctx, validated, &RestoreOptions{ArchivePath: validTar, Out: io.Discard}); err == nil || !strings.Contains(err.Error(), "pre-check stack extract capacity") {
+		checkExtractCapacityFn = origCheckCap
+		t.Fatalf("expected pre-check stack extract capacity error, got %v", err)
+	}
+	checkExtractCapacityFn = origCheckCap
+	assertNoDockerCalls(capRunner, "capacity_check")
+}
+
+func TestRestoreSingleOpenPassCountAndSkipExtract(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-passcount"
+	bundle := buildTestBundle(t, root, stackName)
+	validated := mustValidateBundle(t, &bundle)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+
+	validFilesBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     "valid_stack_file.txt",
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Size:     4,
+	}, []byte("good"))
+	hostRelPath := strings.TrimPrefix(filepath.Clean(bundle.Stacks[0].HostFiles[0].Path), string(filepath.Separator))
+	validHostBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     hostRelPath,
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Size:     2,
+	}, []byte("hi"))
+	hostRecords := []archive.ManifestHostFile{{
+		Path:     bundle.Stacks[0].HostFiles[0].Path,
+		TarPath:  hostRelPath,
+		Owner:    bundle.Stacks[0].HostFiles[0].Owner,
+		FileMode: "0600",
+		Present:  true,
+	}}
+	validTar := buildCustomRestoreContainer(t, root, "valid_count.tar", stackName, &bundle, validFilesBytes, validHostBytes, hostRecords)
+
+	zstdCount := 0
+	countRunner := &fakeOrchRunner{
+		onRun: func(spec *cmdexec.Spec) error {
+			if spec.Name == cmdexec.BinZstd {
+				zstdCount++
+			}
+			return nil
+		},
+	}
+	zstdOrch := newTestOrchestrator(countRunner, pPath, gPath, nil)
+	zstdOrch.Archive = archive.NewEngine(countRunner)
+	if err := zstdOrch.Restore(ctx, validated, &RestoreOptions{
+		ArchivePath: validTar,
+		OnlySteps:   []string{config.RestoreActionComposeDown, config.RestoreActionExtractFiles},
+		Out:         io.Discard,
+	}); err != nil {
+		t.Fatalf("valid Restore failed: %v", err)
+	}
+	if zstdCount != 2 {
+		t.Fatalf("expected exactly 2 zstd passes (validate + extract) for files.tar.zst, got %d", zstdCount)
+	}
+
+	if err := zstdOrch.Restore(ctx, validated, &RestoreOptions{
+		ArchivePath:   validTar,
+		HostFilesMode: RestoreModeAll,
+		OnlySteps:     []string{config.RestoreActionComposeDown},
+		Out:           io.Discard,
+	}); err != nil {
+		t.Fatalf("valid Restore skipping extract steps failed: %v", err)
+	}
+}
+
+func TestRestorePayloadPreparationAndCloseErrors(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-prep-err"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
+
+	emptyRctx := &restoreExecutionContext{
+		manifest: &archive.Manifest{},
+		global:   &bundle.Global,
+		out:      io.Discard,
+	}
+	if err := orch.prepareValidatedRestorePayloads(ctx, emptyRctx, archive.ContainerLimits{}, nil); err != nil {
+		t.Fatalf("expected nil when neither files nor host archives need prep, got %v", err)
+	}
+	if err := emptyRctx.closeFiles(); err != nil {
+		t.Fatalf("expected nil closing empty rctx, got %v", err)
+	}
+
+	origOpenRoot := osOpenRoot
+	osOpenRoot = func(string) (*os.Root, error) {
+		return nil, errors.New("mock open unpack root failed")
+	}
+	needPrepRctx := &restoreExecutionContext{
+		manifest:  &archive.Manifest{FilesArchive: "f.tar.zst"},
+		global:    &bundle.Global,
+		unpackDir: root,
+		out:       io.Discard,
+	}
+	if err := orch.prepareValidatedRestorePayloads(ctx, needPrepRctx, archive.ContainerLimits{}, nil); err == nil || !strings.Contains(err.Error(), "open restore unpack directory") {
+		osOpenRoot = origOpenRoot
+		t.Fatalf("expected open restore unpack directory error, got %v", err)
+	}
+	osOpenRoot = origOpenRoot
+
+	unpackDir := t.TempDir()
+	unpackRoot, err := os.OpenRoot(unpackDir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := unpackRoot.Close(); closeErr != nil {
+			t.Errorf("close unpackRoot: %v", closeErr)
+		}
+	})
+
+	missingFilesRctx := &restoreExecutionContext{
+		manifest:  &archive.Manifest{FilesArchive: "missing_files.tar.zst"},
+		global:    &bundle.Global,
+		unpackDir: unpackDir,
+		out:       io.Discard,
+	}
+	if openFilesErr := orch.openAndValidateInnerArchives(ctx, unpackRoot, missingFilesRctx, archive.ContainerLimits{MaxUncompressedBytes: 1 << 20}, nil, true, false); openFilesErr == nil || !strings.Contains(openFilesErr.Error(), "open staged files archive") {
+		t.Fatalf("expected open staged files archive error, got %v", openFilesErr)
+	}
+
+	missingHostRctx := &restoreExecutionContext{
+		manifest:  &archive.Manifest{HostFilesArchive: "missing_host.tar.zst"},
+		global:    &bundle.Global,
+		hostFiles: []string{"etc/foo"},
+		unpackDir: unpackDir,
+		out:       io.Discard,
+	}
+	if openHostErr := orch.openAndValidateInnerArchives(ctx, unpackRoot, missingHostRctx, archive.ContainerLimits{MaxUncompressedBytes: 1 << 20}, nil, false, true); openHostErr == nil || !strings.Contains(openHostErr.Error(), "open staged host_files archive") {
+		t.Fatalf("expected open staged host_files archive error, got %v", openHostErr)
+	}
+}
+
+func TestRestoreCloseAndDeferErrors(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-close-err"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
+
+	f1, err := os.CreateTemp(root, "closed_files_*")
+	if err != nil {
+		t.Fatalf("CreateTemp f1: %v", err)
+	}
+	if closeErr := f1.Close(); closeErr != nil {
+		t.Fatalf("close f1: %v", closeErr)
+	}
+	f2, err := os.CreateTemp(root, "closed_host_*")
+	if err != nil {
+		t.Fatalf("CreateTemp f2: %v", err)
+	}
+	if closeErr := f2.Close(); closeErr != nil {
+		t.Fatalf("close f2: %v", closeErr)
+	}
+
+	closeErrRctx := &restoreExecutionContext{
+		manifest: &archive.Manifest{
+			FilesArchive:     "closed_f.tar.zst",
+			HostFilesArchive: "closed_h.tar.zst",
+			StackDir:         bundle.Stacks[0].StackDir,
+			HostFiles:        []archive.ManifestHostFile{{Path: bundle.Stacks[0].HostFiles[0].Path, Present: true}},
+		},
+		global:    &bundle.Global,
+		filesFile: f1,
+		hostFile:  f2,
+		hostFiles: []string{"etc/foo"},
+		out:       io.Discard,
+	}
+	if handled, extErr := orch.executeDataOrInfraStep(ctx, closeErrRctx, &config.RestoreStep{Action: config.RestoreActionExtractFiles}); !handled || extErr == nil || !strings.Contains(extErr.Error(), "extract stack files") {
+		t.Fatalf("expected extract stack files error on closed filesFile, got handled=%v err=%v", handled, extErr)
+	}
+	if hostErr := orch.restoreHostFiles(ctx, closeErrRctx); hostErr == nil || !strings.Contains(hostErr.Error(), "extract host_files") {
+		t.Fatalf("expected extract host_files error on closed hostFile, got %v", hostErr)
+	}
+	if closeErr := closeErrRctx.closeFiles(); closeErr == nil || !strings.Contains(closeErr.Error(), "close validated files archive") || !strings.Contains(closeErr.Error(), "close validated host_files archive") {
+		t.Fatalf("expected closeFiles to report both errors, got %v", closeErr)
+	}
+}
+
+func TestRestoreSequenceDeferFileCloseError(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-defer-close"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
+
+	validBytes := encodeSingleTarBytes(t, &tar.Header{Name: "close_defer.txt", Typeflag: tar.TypeReg, Mode: 0o600, Size: 2}, []byte("ok"))
+	validContainer := buildCustomRestoreContainer(t, root, "defer_close.tar", stackName, &bundle, validBytes, nil, nil)
+	var opened archive.Manifest
+	opened.StackDir = bundle.Stacks[0].StackDir
+	opened.StackName = stackName
+	opened.User = config.UserConfig{Name: bundle.Stacks[0].User.Name, UID: bundle.Stacks[0].User.UID, GID: bundle.Stacks[0].User.GID}
+	opened.FilesArchive = archive.StackFilesArchiveName(stackName, "2026-11-16_15-00-00")
+	opened.FilesUncompressedBytes = int64(len(validBytes))
+
+	origFileClose := fileClose
+	fileClose = func(f *os.File) error {
+		if closeErr := f.Close(); closeErr != nil {
+			return closeErr
+		}
+		return errors.New("forced defer file close failure")
+	}
+	deferRctx := &restoreExecutionContext{
+		manifest:  &opened,
+		global:    &bundle.Global,
+		unpackDir: t.TempDir(),
+		out:       io.Discard,
+	}
+	if seqErr := orch.runRestoreSequence(ctx, validContainer, deferRctx, []config.RestoreStep{{Action: config.RestoreActionExtractFiles}}); seqErr == nil || !strings.Contains(seqErr.Error(), "forced defer file close failure") {
+		fileClose = origFileClose
+		t.Fatalf("expected defer fileClose error in runRestoreSequence, got %v", seqErr)
+	}
+	fileClose = origFileClose
 }

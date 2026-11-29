@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -429,22 +431,80 @@ func TestStageStackBackupStepsAndErrors(t *testing.T) {
 			reverseProxyStack.ReverseProxyProvider.DomainsDir = "missing/domains"
 		}},
 	}
+	maxUncompressed := int64(1 << 30)
 	for _, tc := range cases {
 		tc.setup()
-		if _, err := orch.stageStackBackup(ctx, reverseProxyStack, stack, stagingDir, now, stamp); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+		if _, err := orch.stageStackBackup(ctx, io.Discard, maxUncompressed, reverseProxyStack, stack, stagingDir, now, stamp); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 		}
 	}
 
 	reverseProxyStack.ReverseProxyProvider.DomainsDir = "data/conf.d/domains"
+	hostSymlinkDir := filepath.Join(root, "host_dir_warn")
+	if err := os.MkdirAll(hostSymlinkDir, 0o750); err != nil {
+		t.Fatalf("mkdir host_dir_warn: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hostSymlinkDir, "real.conf"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write real.conf: %v", err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(hostSymlinkDir, "skip_sym")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
 	stack.HostFiles = []config.HostFileConfig{{Path: filepath.Join(root, "missing_host_file"), Owner: "app:app", FileMode: "0600", Optional: true}}
-	manifest, err := orch.stageStackBackup(ctx, reverseProxyStack, stack, stagingDir, now, stamp)
+	manifest, err := orch.stageStackBackup(ctx, io.Discard, maxUncompressed, reverseProxyStack, stack, stagingDir, now, stamp)
 	if err != nil {
 		t.Fatalf("stageStackBackup with missing host file failed: %v", err)
 	}
 	if manifest.HostFilesArchive != "" {
 		t.Fatalf("expected empty HostFilesArchive when no host files present, got %q", manifest.HostFilesArchive)
 	}
+
+	var hostWarnBuf bytes.Buffer
+	baseHostWarnRunner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: stackName,
+	}
+	hostWarnOrch := newTestOrchestrator(baseHostWarnRunner, pPath, gPath, nil)
+	hostWarnOrch.Archive = archive.NewEngine(&hostWarnArchiveRunner{
+		fallback: baseHostWarnRunner,
+		hostDir:  hostSymlinkDir,
+	})
+	stack.HostFiles = []config.HostFileConfig{{Path: hostSymlinkDir, Owner: "app:app", DirMode: "0750", FileMode: "0600"}}
+	if _, warnErr := hostWarnOrch.stageStackBackup(ctx, &hostWarnBuf, maxUncompressed, reverseProxyStack, stack, stagingDir, now, stamp); warnErr != nil {
+		t.Fatalf("stageStackBackup with host symlink warning failed: %v", warnErr)
+	}
+	if !strings.Contains(hostWarnBuf.String(), "[backup-warn]") {
+		t.Fatalf("expected [backup-warn] for host_files symlink skip, got %q", hostWarnBuf.String())
+	}
+}
+
+type hostWarnArchiveRunner struct {
+	fallback *fakeOrchRunner
+	hostDir  string
+}
+
+func (r *hostWarnArchiveRunner) Run(ctx context.Context, spec *cmdexec.Spec) error {
+	if spec.Name == cmdexec.BinTar && spec.Stdout != nil && slices.Contains(spec.Args, "/") {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     strings.TrimPrefix(filepath.Join(r.hostDir, "skip_sym"), "/"),
+			Typeflag: tar.TypeSymlink,
+			Linkname: "/etc/group",
+		}); err != nil {
+			return err
+		}
+		if err := tw.Close(); err != nil {
+			return err
+		}
+		_, err := spec.Stdout.Write(buf.Bytes())
+		return err
+	}
+	return r.fallback.Run(ctx, spec)
+}
+
+func (r *hostWarnArchiveRunner) Output(ctx context.Context, spec *cmdexec.Spec) ([]byte, error) {
+	return r.fallback.Output(ctx, spec)
 }
 
 func TestDumpAllDatabasesAndSnapshotDetails(t *testing.T) {
@@ -463,7 +523,7 @@ func TestDumpAllDatabasesAndSnapshotDetails(t *testing.T) {
 	stack := &bundle.Stacks[0]
 
 	stack.Databases = nil
-	dbs, err := orch.dumpAllDatabases(ctx, stack, root, "stamp")
+	dbs, err := orch.dumpAllDatabases(ctx, stack, root, "stamp", int64(1<<30))
 	if err != nil || dbs != nil {
 		t.Fatalf("expected nil dbs on empty databases: %v, %v", dbs, err)
 	}
@@ -498,7 +558,7 @@ func TestDumpAllDatabasesAndSnapshotDetails(t *testing.T) {
 	}
 	for _, tc := range cases {
 		tc.setup()
-		if _, err := orch.snapshotAndArchiveFiles(ctx, stack, filesOut); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+		if _, err := orch.snapshotAndArchiveFiles(ctx, io.Discard, stack, int64(1<<30), filesOut); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 		}
 	}
@@ -512,4 +572,71 @@ func TestDumpAllDatabasesAndSnapshotDetails(t *testing.T) {
 	if !strings.Contains(summary, "dest-included") || strings.Contains(summary, "dest-skipped") {
 		t.Fatalf("expected formatStackDestinations to skip untargeted destinations, got %q", summary)
 	}
+}
+
+func TestBackupSnapshotSanitizerWarnings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-warn"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	stack := &bundle.Stacks[0]
+	filesOut := filepath.Join(root, "warn-files.tar.zst")
+
+	var warnBuf bytes.Buffer
+	warnRunner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: stackName,
+	}
+	warnRunner.onRun = func(spec *cmdexec.Spec) error {
+		if spec.Name == cmdexec.BinTar && spec.Stdout != nil {
+			poisoned, makeErr := makeWarnOrchTarBytes()
+			if makeErr != nil {
+				return makeErr
+			}
+			_, wErr := spec.Stdout.Write(poisoned)
+			return wErr
+		}
+		return nil
+	}
+	warnOrch := newTestOrchestrator(warnRunner, pPath, gPath, nil)
+	if err := warnOrch.LVM.CreateSnapshot(ctx, &stack.LVM); err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if _, err := warnOrch.snapshotAndArchiveFiles(ctx, &warnBuf, stack, int64(1<<30), filesOut); err != nil {
+		t.Fatalf("snapshotAndArchiveFiles with warnings failed: %v", err)
+	}
+	if !strings.Contains(warnBuf.String(), "[backup-warn] stack="+stackName) {
+		t.Fatalf("expected [backup-warn] log in output, got:\n%s", warnBuf.String())
+	}
+}
+
+func makeWarnOrchTarBytes() ([]byte, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	content := []byte("ok\n")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "warn-app.txt",
+		Mode:     0o600,
+		Typeflag: tar.TypeReg,
+		Size:     int64(len(content)),
+	}); err != nil {
+		return nil, err
+	}
+	if _, err := tw.Write(content); err != nil {
+		return nil, err
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "runtime.pipe",
+		Mode:     0o600,
+		Typeflag: tar.TypeFifo,
+	}); err != nil {
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }

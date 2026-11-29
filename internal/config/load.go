@@ -19,6 +19,7 @@ type globalConfigJSON struct {
 	ZstdLevel         *int                `json:"zstd_level"`
 	MinFreeGB         *uint64             `json:"min_free_gb"`
 	MaxArchiveGB      *uint64             `json:"max_archive_gb"`
+	MaxUncompressedGB *uint64             `json:"max_uncompressed_gb"`
 	Retention         *RetentionOverride  `json:"retention"`
 	BackupRoot        string              `json:"backup_root"`
 	RestoreWorkDir    string              `json:"restore_work_dir"`
@@ -124,6 +125,10 @@ func loadGlobalConfig(path string) (GlobalConfig, error) {
 	if raw.MaxArchiveGB != nil {
 		maxArchiveGB = *raw.MaxArchiveGB
 	}
+	maxUncompressedGB := max(uint64(DefaultMaxUncompressedGB), maxArchiveGB)
+	if raw.MaxUncompressedGB != nil {
+		maxUncompressedGB = *raw.MaxUncompressedGB
+	}
 	zstdLevel := DefaultZstdLevel
 	if raw.ZstdLevel != nil {
 		zstdLevel = *raw.ZstdLevel
@@ -151,6 +156,7 @@ func loadGlobalConfig(path string) (GlobalConfig, error) {
 		Destinations:      cleanGlobalDestinations(raw.Destinations),
 		MinFreeGB:         minFreeGB,
 		MaxArchiveGB:      maxArchiveGB,
+		MaxUncompressedGB: maxUncompressedGB,
 		ZstdLevel:         zstdLevel,
 	}, nil
 }

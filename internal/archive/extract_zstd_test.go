@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -20,6 +21,7 @@ func TestExtractStackFilesCleanSlateWithLimitsSuccessAndSymlinks(t *testing.T) {
 	rawTar := makeCustomTarBytes(t, []customTarEntry{
 		{header: &tar.Header{Name: "./", Mode: 0o755, Typeflag: tar.TypeDir}},
 		{header: &tar.Header{Name: "./sub/file.txt", Mode: 0o640, Typeflag: tar.TypeReg, Size: 3}, body: []byte("sub")},
+		{header: &tar.Header{Name: "./sub/hard.txt", Typeflag: tar.TypeLink, Linkname: "./sub/file.txt"}},
 		{header: &tar.Header{Name: "ro_dir", Mode: 0o4750, Typeflag: tar.TypeDir}},
 		{header: &tar.Header{Name: "ro_dir/inner", Mode: 0o750, Typeflag: tar.TypeDir}},
 		{header: &tar.Header{Name: "ro_dir/inner/service.conf", Mode: 0o4640, Typeflag: tar.TypeReg, Size: 5}, body: []byte("cfg=1")},
@@ -55,6 +57,11 @@ func TestExtractStackFilesCleanSlateWithLimitsSuccessAndSymlinks(t *testing.T) {
 	if linkErr != nil || linkTarget != "sub/file.txt" {
 		t.Fatalf("unexpected top_link target %q, err=%v", linkTarget, linkErr)
 	}
+	origInfo, origStatErr := os.Lstat(filepath.Join(stackDir, "sub", "file.txt"))
+	hardInfo, hardStatErr := os.Lstat(filepath.Join(stackDir, "sub", "hard.txt"))
+	if origStatErr != nil || hardStatErr != nil || !os.SameFile(origInfo, hardInfo) {
+		t.Fatalf("expected hard.txt and file.txt to share inode, origErr=%v hardErr=%v", origStatErr, hardStatErr)
+	}
 }
 
 func TestExtractStackTarSecurityRejections(t *testing.T) {
@@ -85,9 +92,37 @@ func TestExtractStackTarSecurityRejections(t *testing.T) {
 			},
 		},
 		{
-			name: "hardlink_rejected",
+			name: "hardlink_missing_target_rejected",
 			entries: []customTarEntry{
 				{header: &tar.Header{Name: "hard", Typeflag: tar.TypeLink, Linkname: "hard_target"}},
+			},
+		},
+		{
+			name: "hardlink_unsafe_target_rejected",
+			entries: []customTarEntry{
+				{header: &tar.Header{Name: "hard_esc", Typeflag: tar.TypeLink, Linkname: "../outside_hl"}},
+			},
+		},
+		{
+			name: "hardlink_to_dir_rejected",
+			entries: []customTarEntry{
+				{header: &tar.Header{Name: "dir_hl", Typeflag: tar.TypeDir, Mode: 0o750}},
+				{header: &tar.Header{Name: "hard_to_dir", Typeflag: tar.TypeLink, Linkname: "dir_hl"}},
+			},
+		},
+		{
+			name: "hardlink_parent_symlink_rejected",
+			entries: []customTarEntry{
+				{header: &tar.Header{Name: "reg_src", Typeflag: tar.TypeReg, Size: 1}, body: []byte("a")},
+				{header: &tar.Header{Name: "sym_p", Typeflag: tar.TypeSymlink, Linkname: "real_p"}},
+				{header: &tar.Header{Name: "sym_p/hl", Typeflag: tar.TypeLink, Linkname: "reg_src"}},
+			},
+		},
+		{
+			name: "chained_symlink_graph_rejected",
+			entries: []customTarEntry{
+				{header: &tar.Header{Name: "chain_esc", Typeflag: tar.TypeSymlink, Linkname: "d1/d2/up/../../outside"}},
+				{header: &tar.Header{Name: "d1/d2/up", Typeflag: tar.TypeSymlink, Linkname: "../.."}},
 			},
 		},
 		{
@@ -164,11 +199,66 @@ func TestExtractStackTarSecurityRejections(t *testing.T) {
 				t.Fatalf("write archive: %v", err)
 			}
 
+			dstDir := filepath.Join(tmp, "dst")
+			keepFile := filepath.Join(dstDir, "keep.txt")
+			if err := os.MkdirAll(dstDir, 0o750); err != nil {
+				t.Fatalf("mkdir dst: %v", err)
+			}
+			if err := os.WriteFile(keepFile, []byte("precious"), 0o600); err != nil {
+				t.Fatalf("write keepFile: %v", err)
+			}
+
 			engine := NewEngine(&fakeArchiveRunner{})
-			if err := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), archivePath, filepath.Join(tmp, "dst"), tt.maxBytes); err == nil {
+			if err := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), archivePath, dstDir, tt.maxBytes); err == nil {
 				t.Fatalf("expected security/limit rejection for %s", tt.name)
 			}
+			if gotKeep, readErr := readFileInDir(t, dstDir, "keep.txt"); readErr != nil || string(gotKeep) != "precious" {
+				t.Fatalf("expected live keepFile preserved after Pass 1 failure for %s, got %q err=%v", tt.name, string(gotKeep), readErr)
+			}
+
+			if tt.maxBytes == 0 {
+				_, directRoot := createTestDstRoot(t, filepath.Join(tmp, "direct_dst"))
+				if err := extractStackTarStream(context.Background(), tar.NewReader(bytes.NewReader(payload)), directRoot); err == nil {
+					t.Fatalf("expected direct extractStackTarStream rejection for %s", tt.name)
+				}
+			}
 		})
+	}
+}
+
+func TestExtractStackCapacityFailurePreservesLiveDir(t *testing.T) {
+	tmp := t.TempDir()
+	stackDir := filepath.Join(tmp, "stack")
+	keepFile := filepath.Join(stackDir, "live.txt")
+	if err := os.MkdirAll(stackDir, 0o750); err != nil {
+		t.Fatalf("mkdir stackDir: %v", err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep-me"), 0o600); err != nil {
+		t.Fatalf("write keepFile: %v", err)
+	}
+
+	bigPayload := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "large_blob.bin", Typeflag: tar.TypeReg, Mode: 0o600, Size: 32768}, body: make([]byte, 32768)},
+	})
+	archivePath := filepath.Join(tmp, "valid.tar.zst")
+	if err := os.WriteFile(archivePath, bigPayload, 0o600); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+
+	origStatfs := extractStatfsFn
+	t.Cleanup(func() { extractStatfsFn = origStatfs })
+	extractStatfsFn = func(_ string, stat *syscall.Statfs_t) error {
+		*stat = syscall.Statfs_t{Bsize: 4096, Bavail: 0, Files: 100, Ffree: 100}
+		return nil
+	}
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	err := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), archivePath, stackDir, 1<<20)
+	if err == nil || !strings.Contains(err.Error(), "insufficient free space") {
+		t.Fatalf("expected insufficient free space error, got %v", err)
+	}
+	if got, readErr := readFileInDir(t, stackDir, "live.txt"); readErr != nil || string(got) != "keep-me" {
+		t.Fatalf("expected live.txt untouched on capacity error, got %q err=%v", string(got), readErr)
 	}
 }
 
@@ -176,15 +266,43 @@ func TestStreamDecompressAndLimitedReaderEdgeCases(t *testing.T) {
 	tmp := t.TempDir()
 	engine := NewEngine(&fakeArchiveRunner{})
 
-	if err := engine.streamDecompressTar(context.Background(), filepath.Join(tmp, "missing.tar.zst"), 1024, func(*tar.Reader) error {
-		return nil
-	}); err == nil {
-		t.Fatal("expected missing archive open error")
+	f, openErr := os.CreateTemp(tmp, "closed-for-seek")
+	if openErr != nil {
+		t.Fatalf("create temp: %v", openErr)
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		t.Fatalf("close temp: %v", closeErr)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, valErr := engine.ValidateStackArchiveFile(canceledCtx, f, "canceled.tar.zst", 1024); valErr == nil {
+		t.Fatal("expected canceled ValidateStackArchiveFile error")
+	}
+	if _, valErr := engine.ValidateStackArchiveFile(context.Background(), f, "closed.tar.zst", 1024); valErr == nil {
+		t.Fatal("expected seek error from closed file in ValidateStackArchiveFile")
+	}
+	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), f, "closed.tar.zst", filepath.Join(tmp, "dst"), 1024, StackTarStats{}, CapacityOptions{}); extErr == nil {
+		t.Fatal("expected seek error from closed file in ExtractValidatedStackArchiveFile")
+	}
+	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), f, "unsafe.tar.zst", "/", 1024, StackTarStats{}, CapacityOptions{}); extErr == nil || !strings.Contains(extErr.Error(), "unsafe stack_dir") {
+		t.Fatal("expected unsafe stack_dir error in ExtractValidatedStackArchiveFile")
+	}
+	if extErr := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), filepath.Join(tmp, "absent_stack.tar.zst"), filepath.Join(tmp, "dst"), 1024); extErr == nil || !strings.Contains(extErr.Error(), "open compressed archive") {
+		t.Fatal("expected open compressed archive error in ExtractStackFilesCleanSlateWithLimits")
 	}
 
-	stubPath := filepath.Join(tmp, "stub.tar.zst")
-	if err := os.WriteFile(stubPath, []byte("stub"), 0o600); err != nil {
-		t.Fatalf("write stub: %v", err)
+	linkRoot, linkRootErr := os.OpenRoot(tmp)
+	if linkRootErr != nil {
+		t.Fatalf("open linkRoot: %v", linkRootErr)
+	}
+	t.Cleanup(func() {
+		if closeErr := linkRoot.Close(); closeErr != nil {
+			t.Errorf("close linkRoot: %v", closeErr)
+		}
+	})
+	if err := defaultRootLink(linkRoot, "missing_src_for_link", "dst_link"); err == nil {
+		t.Fatal("expected defaultRootLink error on missing link source")
 	}
 
 	origPipe := archivePipe
@@ -192,17 +310,51 @@ func TestStreamDecompressAndLimitedReaderEdgeCases(t *testing.T) {
 	archivePipe = func() (*os.File, *os.File, error) {
 		return nil, nil, errors.New("pipe failed")
 	}
-	if err := engine.streamDecompressTar(context.Background(), stubPath, 1024, func(*tar.Reader) error {
+	if err := engine.streamDecompressTarReader(context.Background(), "stub.tar.zst", bytes.NewReader(nil), 1024, func(*tar.Reader) error {
 		return nil
 	}); err == nil {
 		t.Fatal("expected pipe error")
 	}
 	archivePipe = origPipe
 
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
 	if err := extractStackTarStream(canceledCtx, tar.NewReader(bytes.NewReader(nil)), nil); err == nil {
 		t.Fatal("expected canceled context error in extractStackTarStream")
+	}
+}
+
+func TestExtractValidatedStackOpenRootError(t *testing.T) {
+	tmp := t.TempDir()
+	engine := NewEngine(&fakeArchiveRunner{})
+
+	validSmall := filepath.Join(tmp, "valid_openroot_fail.tar.zst")
+	if wErr := os.WriteFile(validSmall, makeDefaultFakeTarBytes(), 0o600); wErr != nil {
+		t.Fatalf("write validSmall: %v", wErr)
+	}
+	validRoot, vrErr := os.OpenRoot(tmp)
+	if vrErr != nil {
+		t.Fatalf("open validRoot: %v", vrErr)
+	}
+	t.Cleanup(func() {
+		if cErr := validRoot.Close(); cErr != nil {
+			t.Errorf("close validRoot: %v", cErr)
+		}
+	})
+	rootFile, rfErr := validRoot.Open("valid_openroot_fail.tar.zst")
+	if rfErr != nil {
+		t.Fatalf("open validSmall: %v", rfErr)
+	}
+	t.Cleanup(func() {
+		if cErr := rootFile.Close(); cErr != nil {
+			t.Errorf("close rootFile: %v", cErr)
+		}
+	})
+	origOpenRoot := openRoot
+	openRoot = func(string) (*os.Root, error) {
+		return nil, errors.New("mock validated openRoot err")
+	}
+	t.Cleanup(func() { openRoot = origOpenRoot })
+	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), rootFile, "openroot.tar.zst", filepath.Join(tmp, "dst_openroot"), 1024, StackTarStats{}, CapacityOptions{AllowReclaim: false}); extErr == nil || !strings.Contains(extErr.Error(), "open stack_dir root") {
+		t.Fatalf("expected open stack_dir root error, got %v", extErr)
 	}
 }
 
@@ -269,6 +421,15 @@ func TestEnsureRootDirAndPendingMetadata(t *testing.T) {
 
 	if err := applyPendingDirMetadata(root, []pendingDirMeta{{relOS: "missing_dir", mode: 0o750}}); err == nil {
 		t.Fatal("expected Chmod error on missing directory")
+	}
+
+	var dirs []pendingDirMeta
+	symlinks := make(map[string]string)
+	if err := extractStackEntry(root, &tar.Header{Name: "abs_bad_sym", Typeflag: tar.TypeSymlink, Linkname: "/etc/fstab"}, bytes.NewReader(nil), "abs_bad_sym", &dirs, symlinks); err == nil || !strings.Contains(err.Error(), "unsafe symlink target") {
+		t.Fatalf("expected unsafe symlink target error in extractStackEntry, got %v", err)
+	}
+	if err := extractStackEntry(root, &tar.Header{Name: "bad_fifo", Typeflag: tar.TypeFifo, Mode: 0o600}, bytes.NewReader(nil), "bad_fifo", &dirs, symlinks); err == nil || !strings.Contains(err.Error(), "unsupported stack tar entry type") {
+		t.Fatalf("expected unsupported stack tar entry type error in extractStackEntry, got %v", err)
 	}
 }
 
