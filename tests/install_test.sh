@@ -298,7 +298,7 @@ test_install_verify_checksum_failure() {
     sha256sum() {
       return 1
     }
-    verify_checksum "${temp_file}" "invalidhash"
+    verify_checksum "${temp_file}" "0000000000000000000000000000000000000000000000000000000000000000"
     has_command sha256sum >/dev/null
     sha256sum >/dev/null 2>&1
   ) >/dev/null 2>&1
@@ -315,8 +315,62 @@ test_install_verify_checksum_no_hasher() {
     has_command() {
       printf "no"
     }
-    verify_checksum "/dev/null" "abc"
+    verify_checksum "/dev/null" "0000000000000000000000000000000000000000000000000000000000000000"
     has_command hasher >/dev/null
+  ) >/dev/null 2>&1
+  exit_code=$?
+  set -e
+  assert_equals "1" "${exit_code}"
+}
+
+test_install_validate_sha256_digest_invalid_chars() {
+  local exit_code
+  set +e
+  (
+    validate_sha256_digest "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+  ) >/dev/null 2>&1
+  exit_code=$?
+  set -e
+  assert_equals "1" "${exit_code}"
+}
+
+test_install_validate_sha256_digest_invalid_length() {
+  local exit_code
+  set +e
+  (
+    validate_sha256_digest "abcdef0123456789"
+  ) >/dev/null 2>&1
+  exit_code=$?
+  set -e
+  assert_equals "1" "${exit_code}"
+}
+
+test_install_validate_asset_name_valid() {
+  (
+    validate_asset_name "bro_1.0.0-rc.1+b1_amd64.deb"
+  )
+  assert_successful_code
+}
+
+test_install_validate_asset_name_traversal() {
+  local candidate
+  local exit_code
+  for candidate in "" "../bro_1.0.0_amd64.deb" "sub/bro_1.0.0_amd64.deb" "-bro_1.0.0_amd64.deb" ".bro_1.0.0_amd64.deb" "bro..amd64.deb" "bro 1.0.0_amd64.deb"; do
+    set +e
+    (
+      validate_asset_name "${candidate}"
+    ) >/dev/null 2>&1
+    exit_code=$?
+    set -e
+    assert_equals "1" "${exit_code}"
+  done
+}
+
+test_install_validate_asset_name_bad_extension() {
+  local exit_code
+  set +e
+  (
+    validate_asset_name "bro_1.0.0_amd64.tar.gz"
   ) >/dev/null 2>&1
   exit_code=$?
   set -e
@@ -640,7 +694,7 @@ test_install_main_download_failure() {
     curl() {
       case "$1" in
       -fSs)
-        printf '{"tag_name":"v1.0.0","assets":[{"name":"bro_1.0.0_amd64.deb","browser_download_url":"https://example.com/test.deb","digest":"sha256:abc"}]}'
+        printf '{"tag_name":"v1.0.0","assets":[{"name":"bro_1.0.0_amd64.deb","browser_download_url":"https://example.com/test.deb","digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}'
         ;;
       -fSsL)
         return 1
@@ -687,7 +741,7 @@ test_install_main_deb_success() {
     curl() {
       case "$1" in
       -fSs)
-        printf '{"tag_name":"v1.0.0","assets":[{"name":"bro_1.0.0_amd64.deb","browser_download_url":"https://example.com/test.deb","digest":"sha256:abc"}]}'
+        printf '{"tag_name":"v1.0.0","assets":[{"name":"bro_1.0.0_amd64.deb","browser_download_url":"https://example.com/test.deb","digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]}'
         ;;
       -fSsL)
         touch "$4"

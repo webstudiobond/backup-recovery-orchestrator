@@ -122,19 +122,44 @@ get_current_version() {
   printf "%s" "${current_version}"
 }
 
+validate_sha256_digest() {
+  local digest
+  digest="${1:-}"
+
+  case "${digest}" in
+  "" | null | *[!0-9a-fA-F]*)
+    die "Invalid SHA256 checksum digest format"
+    ;;
+  *)
+    ;;
+  esac
+
+  test "${#digest}" -eq 64 || die "Invalid SHA256 checksum digest length"
+}
+
+validate_asset_name() {
+  local name
+  name="${1:-}"
+
+  case "${name}" in
+  "" | -* | .* | */* | *..* | *[!A-Za-z0-9._+-]*)
+    die "Unsafe release asset filename: ${name}"
+    ;;
+  *.deb)
+    ;;
+  *)
+    die "Unexpected release asset extension: ${name}"
+    ;;
+  esac
+}
+
 verify_checksum() {
   local target_file
   local expected_digest
   target_file="${1}"
   expected_digest="${2}"
 
-  case "${expected_digest}" in
-  "" | null)
-    die "Checksum verification digest is empty"
-    ;;
-  *)
-    ;;
-  esac
+  validate_sha256_digest "${expected_digest}"
 
   local hasher
   hasher="none"
@@ -239,6 +264,7 @@ main() {
   local asset_name
   asset_name="$(printf "%s" "${release_json}" | jq -r --arg arch "${arch}" '.assets[] | select((.name | endswith(".deb")) and (.name | contains($arch))) | .name' | head -n 1 || true)"
   test -n "${asset_name}" || die "No matching release asset found for architecture ${arch}"
+  validate_asset_name "${asset_name}"
 
   local download_url
   download_url="$(printf "%s" "${release_json}" | jq -r --arg name "${asset_name}" '.assets[] | select(.name == $name) | .browser_download_url' || true)"
@@ -248,6 +274,7 @@ main() {
   expected_hash="$(printf "%s" "${release_json}" | jq -r --arg name "${asset_name}" '.assets[] | select(.name == $name) | .digest // empty' || true)"
   expected_hash="${expected_hash#sha256:}"
   test -n "${expected_hash}" || die "Checksum digest for ${asset_name} is missing from release metadata"
+  validate_sha256_digest "${expected_hash}"
 
   local tmp_dir
   tmp_dir="$(mktemp -d)" || die "Failed to create temporary directory"

@@ -106,6 +106,49 @@ test_generate_repo_check_dependencies_missing() {
   assert_equals "1" "${exit_code}"
 }
 
+test_generate_repo_setup_and_cleanup_gpg_home() {
+  (
+    has_command() {
+      case "$1" in
+      gpgconf)
+        printf "yes"
+        ;;
+      *)
+        printf "no"
+        ;;
+      esac
+    }
+    gpgconf() {
+      return 0
+    }
+    setup_gpg_home
+    assert_directory_exists "${REPO_GNUPGHOME}"
+    assert_equals "${REPO_GNUPGHOME}" "${GNUPGHOME}"
+    local created_dir
+    created_dir="${REPO_GNUPGHOME}"
+    cleanup
+    assert_directory_not_exists "${created_dir}"
+    has_command gpgconf >/dev/null
+    gpgconf >/dev/null
+  )
+  assert_successful_code
+}
+
+test_generate_repo_cleanup_without_gpgconf() {
+  (
+    has_command() {
+      printf "no"
+    }
+    setup_gpg_home
+    local created_dir
+    created_dir="${REPO_GNUPGHOME}"
+    cleanup
+    assert_directory_not_exists "${created_dir}"
+    has_command gpgconf >/dev/null
+  )
+  assert_successful_code
+}
+
 test_generate_repo_import_gpg_key_no_env() {
   local exit_code
   set +e
@@ -117,26 +160,34 @@ test_generate_repo_import_gpg_key_no_env() {
   assert_equals "1" "${exit_code}"
 }
 
-test_generate_repo_import_gpg_key_without_passphrase() {
+test_generate_repo_import_gpg_key_success() {
   (
     gpg() {
       return 0
     }
-    GPG_PRIVATE_KEY="dummy-key" GPG_PASSPHRASE="" import_gpg_key
+    GPG_PRIVATE_KEY="dummy-key" import_gpg_key
     gpg >/dev/null
   )
   assert_successful_code
 }
 
-test_generate_repo_import_gpg_key_with_passphrase() {
-  (
-    gpg() {
-      return 0
-    }
-    GPG_PRIVATE_KEY="dummy-key" GPG_PASSPHRASE="secret" import_gpg_key
-    gpg >/dev/null
-  )
-  assert_successful_code
+test_generate_repo_import_gpg_key_trace_hides_secret() {
+  local GPG_PRIVATE_KEY
+  GPG_PRIVATE_KEY="placeholder-test-material-hidden"
+  local stderr_capture
+  stderr_capture="$(
+    {
+      gpg() {
+        cat >/dev/null
+        return 0
+      }
+      set -x
+      import_gpg_key
+      set +x
+      gpg </dev/null >/dev/null
+    } 2>&1
+  )"
+  assert_not_contains "placeholder-test-material-hidden" "${stderr_capture}"
 }
 
 test_generate_repo_import_gpg_key_failure() {
@@ -146,7 +197,7 @@ test_generate_repo_import_gpg_key_failure() {
     gpg() {
       return 1
     }
-    GPG_PRIVATE_KEY="dummy-key" GPG_PASSPHRASE="" import_gpg_key
+    GPG_PRIVATE_KEY="dummy-key" import_gpg_key
     gpg >/dev/null
   ) >/dev/null 2>&1
   exit_code=$?
@@ -154,7 +205,7 @@ test_generate_repo_import_gpg_key_failure() {
   assert_equals "1" "${exit_code}"
 }
 
-test_generate_repo_sign_detached_no_passphrase() {
+test_generate_repo_sign_detached_success() {
   local tmp_file
   tmp_file="$(mktemp)"
   (
@@ -162,22 +213,7 @@ test_generate_repo_sign_detached_no_passphrase() {
       touch "$7"
       return 0
     }
-    GPG_PASSPHRASE="" sign_detached "${tmp_file}" "${tmp_file}.sig"
-    gpg >/dev/null
-  )
-  assert_successful_code
-  rm -f "${tmp_file}" "${tmp_file}.sig"
-}
-
-test_generate_repo_sign_detached_with_passphrase() {
-  local tmp_file
-  tmp_file="$(mktemp)"
-  (
-    gpg() {
-      touch "${10}"
-      return 0
-    }
-    GPG_PASSPHRASE="secret" sign_detached "${tmp_file}" "${tmp_file}.sig"
+    sign_detached "${tmp_file}" "${tmp_file}.sig"
     gpg >/dev/null
   )
   assert_successful_code
@@ -193,7 +229,7 @@ test_generate_repo_sign_detached_failure() {
     gpg() {
       return 1
     }
-    GPG_PASSPHRASE="" sign_detached "${tmp_file}" "${tmp_file}.sig"
+    sign_detached "${tmp_file}" "${tmp_file}.sig"
     gpg >/dev/null
   ) >/dev/null 2>&1
   exit_code=$?
@@ -202,7 +238,7 @@ test_generate_repo_sign_detached_failure() {
   rm -f "${tmp_file}"
 }
 
-test_generate_repo_sign_clearsign_no_passphrase() {
+test_generate_repo_sign_clearsign_success() {
   local tmp_file
   tmp_file="$(mktemp)"
   (
@@ -210,22 +246,7 @@ test_generate_repo_sign_clearsign_no_passphrase() {
       touch "$6"
       return 0
     }
-    GPG_PASSPHRASE="" sign_clearsign "${tmp_file}" "${tmp_file}.sig"
-    gpg >/dev/null
-  )
-  assert_successful_code
-  rm -f "${tmp_file}" "${tmp_file}.sig"
-}
-
-test_generate_repo_sign_clearsign_with_passphrase() {
-  local tmp_file
-  tmp_file="$(mktemp)"
-  (
-    gpg() {
-      touch "${9}"
-      return 0
-    }
-    GPG_PASSPHRASE="secret" sign_clearsign "${tmp_file}" "${tmp_file}.sig"
+    sign_clearsign "${tmp_file}" "${tmp_file}.sig"
     gpg >/dev/null
   )
   assert_successful_code
@@ -241,7 +262,7 @@ test_generate_repo_sign_clearsign_failure() {
     gpg() {
       return 1
     }
-    GPG_PASSPHRASE="" sign_clearsign "${tmp_file}" "${tmp_file}.sig"
+    sign_clearsign "${tmp_file}" "${tmp_file}.sig"
     gpg >/dev/null
   ) >/dev/null 2>&1
   exit_code=$?

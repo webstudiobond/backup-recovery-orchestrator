@@ -9,6 +9,7 @@ COMPONENTS_NAME="main"
 ARCHITECTURES_NAME="amd64 arm64"
 DESCRIPTION_NAME="Backup & Recovery Orchestrator APT Repository"
 KEEP_COUNT=50
+REPO_GNUPGHOME=""
 
 die() {
   local message
@@ -25,7 +26,22 @@ usage() {
 }
 
 cleanup() {
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM ERR
+  case "${REPO_GNUPGHOME:-}" in
+  "")
+    ;;
+  *)
+    case "$(has_command gpgconf)" in
+    yes)
+      GNUPGHOME="${REPO_GNUPGHOME}" gpgconf --kill all >/dev/null 2>&1 || true
+      ;;
+    *)
+      ;;
+    esac
+    rm -rf "${REPO_GNUPGHOME}"
+    REPO_GNUPGHOME=""
+    ;;
+  esac
 }
 
 has_command() {
@@ -57,17 +73,17 @@ check_dependencies() {
   test -z "${missing}" || die "Missing required commands: ${missing}"
 }
 
-import_gpg_key() {
-  test -n "${GPG_PRIVATE_KEY:-}" || die "GPG_PRIVATE_KEY environment variable is required"
+setup_gpg_home() {
+  REPO_GNUPGHOME="$(mktemp -d)" || die "Failed to create temporary GPG directory"
+  chmod 0700 "${REPO_GNUPGHOME}"
+  export GNUPGHOME="${REPO_GNUPGHOME}"
+  trap cleanup EXIT INT TERM ERR
+}
 
-  case "${GPG_PASSPHRASE:-}" in
-  "")
-    printf "%s\n" "${GPG_PRIVATE_KEY}" | gpg --batch --import >/dev/null 2>&1 || die "Failed to import GPG private key"
-    ;;
-  *)
-    printf "%s\n" "${GPG_PRIVATE_KEY}" | gpg --batch --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" --import >/dev/null 2>&1 || die "Failed to import GPG private key"
-    ;;
-  esac
+import_gpg_key() {
+  test -n "${GPG_PRIVATE_KEY:+yes}" || die "GPG_PRIVATE_KEY environment variable is required"
+  export GPG_PRIVATE_KEY
+  printenv GPG_PRIVATE_KEY | gpg --batch --import >/dev/null 2>&1 || die "Failed to import GPG private key"
 }
 
 sign_detached() {
@@ -76,14 +92,7 @@ sign_detached() {
   source_file="${1}"
   target_sig="${2}"
 
-  case "${GPG_PASSPHRASE:-}" in
-  "")
-    gpg --batch --yes --armor --detach-sign --output "${target_sig}" "${source_file}" || die "Failed to create detached signature for ${source_file}"
-    ;;
-  *)
-    gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" --armor --detach-sign --output "${target_sig}" "${source_file}" || die "Failed to create detached signature for ${source_file}"
-    ;;
-  esac
+  gpg --batch --yes --armor --detach-sign --output "${target_sig}" "${source_file}" || die "Failed to create detached signature for ${source_file}"
 }
 
 sign_clearsign() {
@@ -92,14 +101,7 @@ sign_clearsign() {
   source_file="${1}"
   target_sig="${2}"
 
-  case "${GPG_PASSPHRASE:-}" in
-  "")
-    gpg --batch --yes --clearsign --output "${target_sig}" "${source_file}" || die "Failed to create clearsigned signature for ${source_file}"
-    ;;
-  *)
-    gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" --clearsign --output "${target_sig}" "${source_file}" || die "Failed to create clearsigned signature for ${source_file}"
-    ;;
-  esac
+  gpg --batch --yes --clearsign --output "${target_sig}" "${source_file}" || die "Failed to create clearsigned signature for ${source_file}"
 }
 
 rotate_packages() {
@@ -224,6 +226,7 @@ main() {
   mkdir -p "${output_dir}"
 
   check_dependencies
+  setup_gpg_home
   import_gpg_key
 
   generate_deb_repo "${new_packages_dir}" "${output_dir}" "${existing_repo_dir}"
@@ -234,7 +237,7 @@ main() {
 
 case "${BASH_SOURCE[0]}" in
 "${0}" | "${BASH_SOURCE_OVERRIDE:-}")
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT INT TERM ERR
   main "$@"
   ;;
 *)

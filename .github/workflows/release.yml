@@ -39,7 +39,7 @@ jobs:
             cp README.md "build_linux_${arch}/"
 
             CGO_ENABLED=0 GOOS=linux GOARCH=${arch} go build -trimpath \
-              -ldflags "-s -w -X main.AppVersion=${{ github.ref_name }}" \
+              -ldflags "-s -w -X main.AppVersion=${GITHUB_REF_NAME}" \
               -o "build_linux_${arch}/bro" ./cmd/bro
 
             cd "build_linux_${arch}"
@@ -88,10 +88,11 @@ jobs:
           path: gh-pages-branch
 
       - name: Generate and Sign Repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
-          docker run --rm -v ${{ github.workspace }}:/workspace \
-            -e GPG_PRIVATE_KEY="${{ secrets.GPG_PRIVATE_KEY }}" \
-            -e GPG_PASSPHRASE="${{ secrets.GPG_PASSPHRASE }}" \
+          docker run --rm -v "${GITHUB_WORKSPACE}:/workspace" \
+            -e GPG_PRIVATE_KEY \
             debian:trixie-slim sh -c '
               set -e
               apt-get update -qq
@@ -172,5 +173,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add --all deb/
-          git commit -m "chore: update APT repository for release ${{ github.ref_name }}" || echo "No changes to commit"
+          git commit -m "chore: update APT repository for release ${GITHUB_REF_NAME}" || echo "No changes to commit"
           git push
