@@ -14,7 +14,6 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
-	"github.com/webstudiobond/backup-recovery-orchestrator/internal/dac"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/validator"
 )
 
@@ -26,12 +25,18 @@ func TestRestoreValidationAndErrors(t *testing.T) {
 	stackName := "app-restore-val"
 	bundle := buildTestBundle(t, root, stackName)
 	validated := mustValidateBundle(t, &bundle)
+
 	noProxyRaw := bundle
 	noProxyRaw.Global.ReverseProxyStack = ""
 	noProxyStack := bundle.Stacks[0]
 	noProxyStack.ReverseProxy = config.StackReverseProxyConfig{}
 	noProxyRaw.Stacks = []config.StackConfig{noProxyStack}
 	validatedNoProxy := mustValidateBundle(t, &noProxyRaw)
+
+	missingStackRaw := bundle
+	missingStackRaw.Global.ReverseProxyStack = ""
+	missingStackRaw.Stacks = nil
+	validatedMissingStack := mustValidateBundle(t, &missingStackRaw)
 
 	pPath, gPath := writeFakeAccounts(t, root, stackName)
 	runner := &fakeOrchRunner{snapMount: bundle.Global.LVM.MountPoint, stackName: stackName}
@@ -89,6 +94,13 @@ func TestRestoreValidationAndErrors(t *testing.T) {
 		},
 		{
 			ctx:     ctx,
+			bundle:  validatedMissingStack,
+			opts:    &RestoreOptions{ArchivePath: archivePath},
+			name:    "unconfigured stack rejected",
+			wantErr: "is not configured in conf_dir",
+		},
+		{
+			ctx:     ctx,
 			bundle:  validated,
 			opts:    &RestoreOptions{ArchivePath: archivePath, ReverseProxyMode: "invalid-proxy-mode"},
 			name:    "reverse-proxy selection error",
@@ -108,13 +120,6 @@ func TestRestoreValidationAndErrors(t *testing.T) {
 			name:    "no steps remaining after filtering",
 			wantErr: "no restore steps selected after filtering",
 		},
-		{
-			ctx:     ctx,
-			bundle:  validatedNoProxy,
-			opts:    &RestoreOptions{ArchivePath: archivePath, ReverseProxyMode: RestoreModeAll},
-			name:    "missing reverse_proxy_stack fails fast before restore",
-			wantErr: "global reverse_proxy_stack provider is required to deploy reverse-proxy assets",
-		},
 	}
 
 	for _, tc := range cases {
@@ -130,11 +135,23 @@ func TestRestoreValidationAndErrors(t *testing.T) {
 	if err := orch.Restore(ctx, validatedNoProxy, &RestoreOptions{
 		ArchivePath:      archivePath,
 		ReverseProxyMode: RestoreModeAll,
-		OnlySteps:        []string{bundle.Stacks[0].RestoreSteps[0].Action},
 		DryRun:           true,
 		Out:              io.Discard,
 	}); err != nil {
-		t.Fatalf("expected restore dry-run without reverse_proxy_stack to succeed when deploy_reverse_proxy is skipped, got %v", err)
+		t.Fatalf("expected restore dry-run without reverse_proxy_stack to succeed when stack configures no reverse_proxy assets, got %v", err)
+	}
+
+	if _, prereqErr := buildRestorePlan(
+		&config.StackConfig{
+			ReverseProxy: config.StackReverseProxyConfig{DomainConfs: []string{"plan-prereq.example.com.conf"}},
+		},
+		&archive.Manifest{
+			ReverseProxy: config.StackReverseProxyConfig{DomainConfs: []string{"plan-prereq.example.com.conf"}},
+		},
+		nil,
+		&RestoreOptions{ReverseProxyMode: RestoreModeAll},
+	); prereqErr == nil || !strings.Contains(prereqErr.Error(), "global reverse_proxy_stack provider is required") {
+		t.Fatalf("expected reverse_proxy_stack provider prerequisite error, got %v", prereqErr)
 	}
 }
 
@@ -218,6 +235,100 @@ func TestRestoreDryRunAndSuccess(t *testing.T) {
 	}
 }
 
+func TestRestoreOwnerRemapAndConfigAuthority(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-remap"
+	bundle := buildTestBundle(t, root, stackName)
+	bundle.Stacks[0].Databases = nil
+	bundle.Stacks[0].HostFiles = nil
+	bundle.Stacks[0].DAC = []config.DACRule{
+		{Path: "data.txt", Owner: "stack:stack", FileMode: "0600"},
+	}
+	bundle.Stacks[0].RestoreSteps = []config.RestoreStep{
+		{Action: config.RestoreActionExtractFiles},
+		{Action: config.RestoreActionApplyDAC},
+	}
+
+	oldUser := config.UserConfig{Name: stackName, UID: 1001, GID: 1001}
+	filesBytes := encodeSingleTarBytes(t, &tar.Header{
+		Name:     "data.txt",
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Uid:      1001,
+		Gid:      1001,
+		Size:     4,
+	}, []byte("ok\n!"))
+
+	stagingDir := t.TempDir()
+	filesArchive := archive.StackFilesArchiveName(stackName, "2026-11-16_15-00-00")
+	if err := os.WriteFile(filepath.Join(stagingDir, filesArchive), filesBytes, 0o600); err != nil {
+		t.Fatalf("write files archive: %v", err)
+	}
+	manifest := archive.Manifest{
+		SchemaVersion:          archive.ManifestSchemaVersion,
+		CreatedAt:              "2026-11-17T10:00:00Z",
+		StackName:              stackName,
+		FilesArchive:           filesArchive,
+		FilesUncompressedBytes: int64(len(filesBytes)),
+		User:                   oldUser,
+		HostFiles: []archive.ManifestHostFile{
+			{Path: "/etc/gshadow", TarPath: "etc/gshadow", Present: true},
+		},
+		ReverseProxy: config.StackReverseProxyConfig{
+			DomainConfs: []string{"rogue-remap.example.com.conf"},
+		},
+	}
+	tarPath := filepath.Join(root, "remap_restore.tar")
+	if err := archive.NewEngine(&fakeOrchRunner{}).AssembleContainer(ctx, &manifest, stagingDir, tarPath); err != nil {
+		t.Fatalf("AssembleContainer: %v", err)
+	}
+
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	runner := &fakeOrchRunner{}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+	validated := mustValidateBundle(t, &bundle)
+
+	var dryBuf bytes.Buffer
+	if err := orch.Restore(ctx, validated, &RestoreOptions{
+		ArchivePath:      tarPath,
+		ReverseProxyMode: RestoreModeAll,
+		HostFilesMode:    RestoreModeAll,
+		DryRun:           true,
+		Out:              &dryBuf,
+	}); err != nil {
+		t.Fatalf("dry-run Restore with owner remap failed: %v", err)
+	}
+	assertContainsAll(t, dryBuf.String(), []string{
+		"uid=1010, gid=1010",
+		"owner_remap: uid 1001->1010, gid 1001->1010",
+		"host_files: []",
+		"reverse_proxy_domains: []",
+	})
+
+	var partialDry bytes.Buffer
+	printRestoreDryRun(&partialDry, &bundle.Stacks[0], &archive.Manifest{
+		CreatedAt: "2026-11-18T00:00:00Z",
+		User:      config.UserConfig{UID: 0, GID: 1001},
+	}, "existing", archive.NewOwnerRemap(config.UserConfig{UID: 0, GID: 1001}, config.UserConfig{UID: 1010, GID: 1020}), reverseProxySelection{}, nil, nil)
+	if !strings.Contains(partialDry.String(), "owner_remap: gid 1001->1020") {
+		t.Fatalf("expected partial gid-only remap log, got:\n%s", partialDry.String())
+	}
+
+	var runBuf bytes.Buffer
+	if err := orch.Restore(ctx, validated, &RestoreOptions{
+		ArchivePath: tarPath,
+		Out:         &runBuf,
+	}); err != nil {
+		t.Fatalf("Restore with owner remap failed: %v", err)
+	}
+	if !strings.Contains(runBuf.String(), "remapping archive uid 1001->1010, gid 1001->1010") {
+		t.Fatalf("expected remap log in output, got:\n%s", runBuf.String())
+	}
+}
+
 func TestRunRestoreSequenceAndErrors(t *testing.T) {
 	t.Parallel()
 
@@ -231,13 +342,13 @@ func TestRunRestoreSequenceAndErrors(t *testing.T) {
 
 	manifest := &archive.Manifest{
 		StackName: stackName,
-		StackDir:  bundle.Stacks[0].StackDir,
 	}
 
 	unpackErr := orch.runRestoreSequence(
 		ctx,
 		filepath.Join(root, "missing.tar"),
 		&restoreExecutionContext{
+			stack:     &bundle.Stacks[0],
 			manifest:  manifest,
 			global:    &bundle.Global,
 			out:       io.Discard,
@@ -258,6 +369,7 @@ func TestRunRestoreSequenceAndErrors(t *testing.T) {
 		ctx,
 		archivePath,
 		&restoreExecutionContext{
+			stack:     &bundle.Stacks[0],
 			manifest:  manifest,
 			global:    &bundle.Global,
 			out:       io.Discard,
@@ -270,430 +382,6 @@ func TestRunRestoreSequenceAndErrors(t *testing.T) {
 	}
 }
 
-func TestExecuteComposeLifecycleDown(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	composeFile := filepath.Join(root, "docker-compose.yaml")
-	if err := os.WriteFile(composeFile, []byte("services: {}\n"), 0o600); err != nil {
-		t.Fatalf("write compose file: %v", err)
-	}
-
-	pPath, gPath := writeFakeAccounts(t, root, "app-comp-down")
-	runner := &fakeOrchRunner{failMatch: "down"}
-	failOrch := newTestOrchestrator(runner, pPath, gPath, nil)
-
-	for idx, path := range []string{filepath.Join(root, "absent.yaml"), composeFile} {
-		step := config.RestoreStep{Action: "compose_down"}
-		handled, err := failOrch.executeComposeLifecycleStep(ctx, path, &step)
-		if !handled {
-			t.Fatal("expected handled=true")
-		}
-		if idx == 0 && err != nil {
-			t.Fatalf("expected nil err for absent compose file, got %v", err)
-		}
-		if idx == 1 && (err == nil || !strings.Contains(err.Error(), "compose down")) {
-			t.Fatalf("expected compose down error, got %v", err)
-		}
-	}
-}
-
-func TestExecuteComposeLifecycleRestart(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	composeFile := filepath.Join(root, "docker-compose.yaml")
-	if err := os.WriteFile(composeFile, []byte("services: {}\n"), 0o600); err != nil {
-		t.Fatalf("write compose file: %v", err)
-	}
-
-	pPath, gPath := writeFakeAccounts(t, root, "app-comp-restart")
-	failOrch := newTestOrchestrator(&fakeOrchRunner{failMatch: "compose "}, pPath, gPath, nil)
-	okOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
-
-	for idx, orch := range []*Orchestrator{failOrch, okOrch} {
-		step := config.RestoreStep{Action: "compose_restart", Services: []string{"web_gamma"}}
-		handled, err := orch.executeComposeLifecycleStep(ctx, composeFile, &step)
-		if !handled {
-			t.Fatal("expected handled=true")
-		}
-		if idx == 0 && (err == nil || !strings.Contains(err.Error(), "compose restart")) {
-			t.Fatalf("expected restart error, got %v", err)
-		}
-		if idx == 1 && err != nil {
-			t.Fatalf("expected restart success, got %v", err)
-		}
-	}
-}
-
-func TestExecuteComposeLifecycleOther(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	composeFile := filepath.Join(root, "docker-compose.yaml")
-	if err := os.WriteFile(composeFile, []byte("services: {}\n"), 0o600); err != nil {
-		t.Fatalf("write compose file: %v", err)
-	}
-
-	pPath, gPath := writeFakeAccounts(t, root, "app-comp-other")
-	failOrch := newTestOrchestrator(&fakeOrchRunner{failMatch: "compose "}, pPath, gPath, nil)
-
-	cases := []struct {
-		composePath string
-		wantErr     string
-		name        string
-		step        config.RestoreStep
-		wantHandled bool
-	}{
-		{
-			step:        config.RestoreStep{Action: "compose_up", Services: []string{"web_alpha"}},
-			composePath: composeFile,
-			wantErr:     "compose up",
-			name:        "compose up error",
-			wantHandled: true,
-		},
-		{
-			step:        config.RestoreStep{Action: "wait_healthy", Services: []string{"web_beta"}, TimeoutSec: 1},
-			composePath: composeFile,
-			wantErr:     "wait healthy",
-			name:        "wait healthy error",
-			wantHandled: true,
-		},
-		{
-			step:        config.RestoreStep{Action: "compose_run", Service: "web_delta", Command: []string{"true"}},
-			composePath: composeFile,
-			wantErr:     "compose run",
-			name:        "compose run delegate",
-			wantHandled: true,
-		},
-		{
-			step:        config.RestoreStep{Action: "unsupported_lifecycle"},
-			composePath: composeFile,
-			name:        "unsupported lifecycle action",
-			wantHandled: false,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			gotHandled, gotErr := failOrch.executeComposeLifecycleStep(ctx, tc.composePath, &tc.step)
-			if gotHandled != tc.wantHandled {
-				t.Fatalf("expected handled=%v, got %v", tc.wantHandled, gotHandled)
-			}
-			if tc.wantErr != "" && (gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantErr)) {
-				t.Fatalf("expected error containing %q, got %v", tc.wantErr, gotErr)
-			}
-			if tc.wantErr == "" && gotErr != nil {
-				t.Fatalf("unexpected error: %v", gotErr)
-			}
-		})
-	}
-}
-
-func TestExecuteComposeRestoreCommand(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	pPath, gPath := writeFakeAccounts(t, root, "app-cmd")
-
-	okOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
-	failOrch := newTestOrchestrator(&fakeOrchRunner{failMatch: "-T"}, pPath, gPath, nil)
-	composeFile := filepath.Join(root, "docker-compose.yaml")
-
-	for _, tc := range []struct {
-		action  string
-		service string
-	}{
-		{action: "compose_exec", service: "app"},
-		{action: "compose_run", service: "worker"},
-	} {
-		step := config.RestoreStep{Action: tc.action, Service: tc.service, Command: []string{"ls"}}
-		if err := okOrch.executeComposeRestoreCommand(ctx, composeFile, &step); err != nil {
-			t.Fatalf("expected %s success, got %v", tc.action, err)
-		}
-
-		errStep := config.RestoreStep{Action: tc.action, Service: tc.service, Args: []string{"ls"}}
-		if err := failOrch.executeComposeRestoreCommand(ctx, composeFile, &errStep); err == nil {
-			t.Fatalf("expected %s error, got nil", tc.action)
-		}
-	}
-}
-
-func TestExecuteDataExtractFiles(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	stackName := "app-data-extract"
-	bundle := buildTestBundle(t, root, stackName)
-	pPath, gPath := writeFakeAccounts(t, root, stackName)
-
-	runner := &fakeOrchRunner{snapMount: bundle.Global.LVM.MountPoint, stackName: stackName}
-	okOrch := newTestOrchestrator(runner, pPath, gPath, nil)
-	failOrch := newTestOrchestrator(&fakeOrchRunner{failMatch: "zstd -dc"}, pPath, gPath, nil)
-
-	unpackDir := t.TempDir()
-	tarBytes, tarErr := makeFakeOrchTarBytes()
-	if tarErr != nil {
-		t.Fatalf("makeFakeOrchTarBytes: %v", tarErr)
-	}
-
-	rctx := &restoreExecutionContext{
-		manifest: &archive.Manifest{
-			StackName:              stackName,
-			StackDir:               bundle.Stacks[0].StackDir,
-			User:                   bundle.Stacks[0].User,
-			FilesUncompressedBytes: int64(len(tarBytes)),
-		},
-		global:    &bundle.Global,
-		out:       io.Discard,
-		unpackDir: unpackDir,
-	}
-
-	extractCases := []struct {
-		orch        *Orchestrator
-		archiveName string
-		wantErr     string
-		name        string
-		limit       int64
-	}{
-		{
-			orch:    okOrch,
-			wantErr: "manifest missing files_archive",
-			name:    "missing archive",
-		},
-		{
-			orch:        failOrch,
-			archiveName: "files_zstd_err.tar.zst",
-			wantErr:     "extract stack files",
-			name:        "zstd error",
-			limit:       int64(len(tarBytes)),
-		},
-		{
-			orch:        okOrch,
-			archiveName: "files_limit.tar.zst",
-			wantErr:     "exceeds maximum allowed size",
-			name:        "declared uncompressed limit exceeded",
-			limit:       64,
-		},
-		{
-			orch:        okOrch,
-			archiveName: "files_ok.tar.zst",
-			name:        "extract success",
-			limit:       int64(len(tarBytes)),
-		},
-	}
-	for _, tc := range extractCases {
-		if tc.archiveName != "" {
-			if err := os.WriteFile(filepath.Join(unpackDir, tc.archiveName), tarBytes, 0o600); err != nil {
-				t.Fatalf("write %s: %v", tc.archiveName, err)
-			}
-		}
-		rctx.manifest.FilesArchive = tc.archiveName
-		rctx.manifest.FilesUncompressedBytes = tc.limit
-		handled, err := tc.orch.executeDataOrInfraStep(ctx, rctx, &config.RestoreStep{Action: "extract_files"})
-		if !handled {
-			t.Fatalf("expected handled=true for %s", tc.name)
-		}
-		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-			t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
-		}
-		if tc.wantErr == "" && err != nil {
-			t.Fatalf("unexpected error for %s: %v", tc.name, err)
-		}
-	}
-}
-
-func TestExecuteDataMoveAndUnhandled(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	stackName := "app-data-move"
-	bundle := buildTestBundle(t, root, stackName)
-	pPath, gPath := writeFakeAccounts(t, root, stackName)
-	okOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
-	rctx := &restoreExecutionContext{
-		manifest: &archive.Manifest{
-			StackName: stackName,
-			StackDir:  bundle.Stacks[0].StackDir,
-			User:      bundle.Stacks[0].User,
-		},
-		global: &bundle.Global,
-		out:    io.Discard,
-	}
-
-	handled, errMove := okOrch.executeDataOrInfraStep(ctx, rctx, &config.RestoreStep{Action: "move_contents", From: "nonexistent", To: "dst"})
-	if !handled || errMove == nil || !strings.Contains(errMove.Error(), "stat source directory") {
-		t.Fatalf("expected move_contents error, got handled=%v err=%v", handled, errMove)
-	}
-
-	handled, errDefault := okOrch.executeDataOrInfraStep(ctx, rctx, &config.RestoreStep{Action: "unhandled_data_action"})
-	if handled || errDefault != nil {
-		t.Fatalf("expected unhandled action returning false and nil err, got handled=%v err=%v", handled, errDefault)
-	}
-	if got := effectiveInnerExtractLimit(0, 2<<30); got != 2<<30 {
-		t.Fatalf("expected fallback limit 2 GiB, got %d", got)
-	}
-	if got := effectiveInnerExtractLimit(100, 2<<30); got != 100 {
-		t.Fatalf("expected declared limit 100, got %d", got)
-	}
-	if got := effectiveInnerExtractLimit(4<<30, 2<<30); got != 2<<30 {
-		t.Fatalf("expected clamped limit 2 GiB, got %d", got)
-	}
-	if got := globalMaxUncompressedBytes(nil); got <= 0 {
-		t.Fatalf("expected positive default globalMaxUncompressedBytes, got %d", got)
-	}
-	if got := globalMaxUncompressedBytes(&config.GlobalConfig{MaxArchiveGB: 2}); got != int64(config.DefaultMaxUncompressedGB)<<30 {
-		t.Fatalf("unexpected globalMaxUncompressedBytes: %d", got)
-	}
-}
-
-func TestExecuteDataApplyDAC(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	root := t.TempDir()
-	stackName := "app-data-dac"
-	bundle := buildTestBundle(t, root, stackName)
-	pPath, gPath := writeFakeAccounts(t, root, stackName)
-
-	runner := &fakeOrchRunner{snapMount: bundle.Global.LVM.MountPoint, stackName: stackName}
-	okOrch := newTestOrchestrator(runner, pPath, gPath, nil)
-	dacErrOrch := newTestOrchestrator(runner, pPath, gPath, nil)
-	dacErrOrch.DAC = &dac.Applier{
-		LookupUser: func(_ string) (int, error) { return 0, os.ErrNotExist },
-	}
-
-	rctx := &restoreExecutionContext{
-		manifest: &archive.Manifest{
-			StackName: stackName,
-			StackDir:  bundle.Stacks[0].StackDir,
-			User:      bundle.Stacks[0].User,
-		},
-		global:    &bundle.Global,
-		out:       io.Discard,
-		unpackDir: t.TempDir(),
-	}
-
-	dacCases := []struct {
-		orch    *Orchestrator
-		wantErr string
-		name    string
-		rules   []config.DACRule
-	}{
-		{
-			orch: okOrch,
-			name: "empty rules",
-		},
-		{
-			orch:    dacErrOrch,
-			rules:   []config.DACRule{{Path: "absent-dac-file", Owner: bundle.Stacks[0].DAC[0].Owner, FileMode: "0600"}},
-			wantErr: "apply stack DAC",
-			name:    "apply error",
-		},
-		{
-			orch:  okOrch,
-			rules: bundle.Stacks[0].DAC,
-			name:  "apply success",
-		},
-	}
-	for _, tc := range dacCases {
-		rctx.manifest.DAC = tc.rules
-		handled, err := tc.orch.executeDataOrInfraStep(ctx, rctx, &config.RestoreStep{Action: "apply_dac"})
-		if !handled {
-			t.Fatalf("expected handled=true for %s", tc.name)
-		}
-		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-			t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
-		}
-		if tc.wantErr == "" && err != nil {
-			t.Fatalf("unexpected error for %s: %v", tc.name, err)
-		}
-	}
-}
-
-func TestExecuteRestoreStepUnsupported(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	pPath, gPath := writeFakeAccounts(t, root, "app-step")
-	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
-
-	rctx := &restoreExecutionContext{
-		manifest: &archive.Manifest{
-			ComposeFile: filepath.Join(root, "docker-compose.yaml"),
-		},
-	}
-	err := orch.executeRestoreStep(context.Background(), rctx, &config.RestoreStep{Action: "not_a_real_action"})
-	if err == nil || !strings.Contains(err.Error(), "unsupported restore step action") {
-		t.Fatalf("expected unsupported restore step action error, got %v", err)
-	}
-}
-
-func TestEffectiveAndFilterRestoreSteps(t *testing.T) {
-	t.Parallel()
-
-	customManifest := &archive.Manifest{
-		RestoreSteps: []config.RestoreStep{{Action: "custom_step"}},
-	}
-	steps := effectiveRestoreSteps(customManifest)
-	if len(steps) != 1 || steps[0].Action != "custom_step" {
-		t.Fatalf("expected 1 custom step, got %+v", steps)
-	}
-
-	defaultSteps := effectiveRestoreSteps(&archive.Manifest{})
-	if len(defaultSteps) != 7 {
-		t.Fatalf("expected 7 default steps, got %d", len(defaultSteps))
-	}
-
-	inputSteps := []config.RestoreStep{
-		{Action: "filter_s1"},
-		{Action: "filter_s2"},
-		{Action: "filter_s3"},
-		{Action: "filter_s4"},
-		{Action: "filter_s5"},
-		{Action: "filter_s6"},
-		{Action: "filter_s7"},
-	}
-
-	filterCases := []struct {
-		name      string
-		only      []string
-		skip      []string
-		wantCount int
-	}{
-		{
-			only:      []string{"filter_s1", "filter_s2"},
-			name:      "only filter",
-			wantCount: 2,
-		},
-		{
-			skip:      []string{"filter_s3"},
-			name:      "skip filter",
-			wantCount: 6,
-		},
-		{
-			only:      []string{"filter_s5", "filter_s6"},
-			skip:      []string{"filter_s7"},
-			name:      "both filters",
-			wantCount: 2,
-		},
-	}
-
-	for _, tc := range filterCases {
-		filtered := filterRestoreSteps(inputSteps, tc.only, tc.skip)
-		if len(filtered) != tc.wantCount {
-			t.Fatalf("%s: expected %d steps, got %d", tc.name, tc.wantCount, len(filtered))
-		}
-	}
-}
-
 func buildCustomRestoreContainer(t *testing.T, root, archiveFileName, stackName string, bundle *config.Bundle, filesBytes, hostBytes []byte, hostFiles []archive.ManifestHostFile) string {
 	t.Helper()
 
@@ -703,15 +391,12 @@ func buildCustomRestoreContainer(t *testing.T, root, archiveFileName, stackName 
 		SchemaVersion: archive.ManifestSchemaVersion,
 		CreatedAt:     "2026-11-16T15:00:00Z",
 		StackName:     stackName,
-		StackDir:      stack.StackDir,
-		ComposeFile:   filepath.Join(stack.StackDir, "docker-compose.yaml"),
 		User: config.UserConfig{
 			Name: stack.User.Name,
 			UID:  stack.User.UID,
 			GID:  stack.User.GID,
 		},
-		RestoreSteps: stack.RestoreSteps,
-		HostFiles:    hostFiles,
+		HostFiles: hostFiles,
 	}
 	if filesBytes != nil {
 		manifest.FilesArchive = archive.StackFilesArchiveName(stackName, "2026-11-16_15-00-00")
@@ -760,6 +445,14 @@ func TestRestorePreComposeDownRejectionAndSingleOpenPassCount(t *testing.T) {
 	root := t.TempDir()
 	stackName := "app-precheck"
 	bundle := buildTestBundle(t, root, stackName)
+	validatedWithDB := mustValidateBundle(t, &bundle)
+	bundle.Stacks[0].Databases = nil
+	bundle.Stacks[0].RestoreSteps = []config.RestoreStep{
+		{Action: config.RestoreActionComposeDown},
+		{Action: config.RestoreActionExtractFiles},
+		{Action: config.RestoreActionApplyDAC},
+		{Action: config.RestoreActionExtractHostFiles},
+	}
 	validated := mustValidateBundle(t, &bundle)
 	pPath, gPath := writeFakeAccounts(t, root, stackName)
 
@@ -787,11 +480,9 @@ func TestRestorePreComposeDownRejectionAndSingleOpenPassCount(t *testing.T) {
 		Linkname: "/etc/shadow",
 	}, nil)
 	hostRecords := []archive.ManifestHostFile{{
-		Path:     bundle.Stacks[0].HostFiles[0].Path,
-		TarPath:  hostRelPath,
-		Owner:    bundle.Stacks[0].HostFiles[0].Owner,
-		FileMode: "0600",
-		Present:  true,
+		Path:    bundle.Stacks[0].HostFiles[0].Path,
+		TarPath: hostRelPath,
+		Present: true,
 	}}
 
 	poisonFilesTar := buildCustomRestoreContainer(t, root, "poison_files.tar", stackName, &bundle, poisonFilesBytes, nil, nil)
@@ -842,6 +533,17 @@ func TestRestorePreComposeDownRejectionAndSingleOpenPassCount(t *testing.T) {
 	}
 	checkExtractCapacityFn = origCheckCap
 	assertNoDockerCalls(capRunner, "capacity_check")
+
+	dbDryRunner := &fakeOrchRunner{}
+	dbDryOrch := newTestOrchestrator(dbDryRunner, pPath, gPath, nil)
+	if err := dbDryOrch.Restore(ctx, validatedWithDB, &RestoreOptions{
+		ArchivePath: validTar,
+		DryRun:      true,
+		Out:         io.Discard,
+	}); err == nil || !strings.Contains(err.Error(), `database_id "primary" not found in manifest`) {
+		t.Fatalf("expected dry-run early failure for missing manifest database, got %v", err)
+	}
+	assertNoDockerCalls(dbDryRunner, "db_dry_run_fail_fast")
 }
 
 func TestRestoreSingleOpenPassCountAndSkipExtract(t *testing.T) {
@@ -866,11 +568,9 @@ func TestRestoreSingleOpenPassCountAndSkipExtract(t *testing.T) {
 		Size:     2,
 	}, []byte("hi"))
 	hostRecords := []archive.ManifestHostFile{{
-		Path:     bundle.Stacks[0].HostFiles[0].Path,
-		TarPath:  hostRelPath,
-		Owner:    bundle.Stacks[0].HostFiles[0].Owner,
-		FileMode: "0600",
-		Present:  true,
+		Path:    bundle.Stacks[0].HostFiles[0].Path,
+		TarPath: hostRelPath,
+		Present: true,
 	}}
 	validTar := buildCustomRestoreContainer(t, root, "valid_count.tar", stackName, &bundle, validFilesBytes, validHostBytes, hostRecords)
 
@@ -915,6 +615,7 @@ func TestRestorePayloadPreparationAndCloseErrors(t *testing.T) {
 	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
 
 	emptyRctx := &restoreExecutionContext{
+		stack:    &bundle.Stacks[0],
 		manifest: &archive.Manifest{},
 		global:   &bundle.Global,
 		out:      io.Discard,
@@ -931,6 +632,7 @@ func TestRestorePayloadPreparationAndCloseErrors(t *testing.T) {
 		return nil, errors.New("mock open unpack root failed")
 	}
 	needPrepRctx := &restoreExecutionContext{
+		stack:     &bundle.Stacks[0],
 		manifest:  &archive.Manifest{FilesArchive: "f.tar.zst"},
 		global:    &bundle.Global,
 		unpackDir: root,
@@ -954,7 +656,11 @@ func TestRestorePayloadPreparationAndCloseErrors(t *testing.T) {
 	})
 
 	missingFilesRctx := &restoreExecutionContext{
-		manifest:  &archive.Manifest{FilesArchive: "missing_files.tar.zst"},
+		stack: &bundle.Stacks[0],
+		manifest: &archive.Manifest{
+			FilesArchive: "missing_files_archive.tar.zst",
+			Artifacts:    map[string]string{"missing_files_archive.tar.zst": "deadbeef"},
+		},
 		global:    &bundle.Global,
 		unpackDir: unpackDir,
 		out:       io.Discard,
@@ -963,15 +669,42 @@ func TestRestorePayloadPreparationAndCloseErrors(t *testing.T) {
 		t.Fatalf("expected open staged files archive error, got %v", openFilesErr)
 	}
 
-	missingHostRctx := &restoreExecutionContext{
-		manifest:  &archive.Manifest{HostFilesArchive: "missing_host.tar.zst"},
+	unverifiedFilesRctx := &restoreExecutionContext{
+		stack:     &bundle.Stacks[0],
+		manifest:  &archive.Manifest{FilesArchive: "unverified_files_archive.tar.zst"},
 		global:    &bundle.Global,
-		hostFiles: []string{"etc/foo"},
+		unpackDir: unpackDir,
+		out:       io.Discard,
+	}
+	if unverifiedFilesErr := orch.openAndValidateInnerArchives(ctx, unpackRoot, unverifiedFilesRctx, archive.ContainerLimits{MaxUncompressedBytes: 1 << 20}, nil, true, false); unverifiedFilesErr == nil || !strings.Contains(unverifiedFilesErr.Error(), "files_archive:") {
+		t.Fatalf("expected files_archive artifact validation error, got %v", unverifiedFilesErr)
+	}
+
+	missingHostRctx := &restoreExecutionContext{
+		stack: &bundle.Stacks[0],
+		manifest: &archive.Manifest{
+			HostFilesArchive: "missing_host_archive.tar.zst",
+			Artifacts:        map[string]string{"missing_host_archive.tar.zst": "deadbeef"},
+		},
+		global:    &bundle.Global,
+		hostFiles: []string{"etc/foo_missing"},
 		unpackDir: unpackDir,
 		out:       io.Discard,
 	}
 	if openHostErr := orch.openAndValidateInnerArchives(ctx, unpackRoot, missingHostRctx, archive.ContainerLimits{MaxUncompressedBytes: 1 << 20}, nil, false, true); openHostErr == nil || !strings.Contains(openHostErr.Error(), "open staged host_files archive") {
 		t.Fatalf("expected open staged host_files archive error, got %v", openHostErr)
+	}
+
+	unverifiedHostRctx := &restoreExecutionContext{
+		stack:     &bundle.Stacks[0],
+		manifest:  &archive.Manifest{HostFilesArchive: "unverified_host_archive.tar.zst"},
+		global:    &bundle.Global,
+		hostFiles: []string{"etc/foo_unverified"},
+		unpackDir: unpackDir,
+		out:       io.Discard,
+	}
+	if unverifiedHostErr := orch.openAndValidateInnerArchives(ctx, unpackRoot, unverifiedHostRctx, archive.ContainerLimits{MaxUncompressedBytes: 1 << 20}, nil, false, true); unverifiedHostErr == nil || !strings.Contains(unverifiedHostErr.Error(), "host_files_archive:") {
+		t.Fatalf("expected host_files_archive artifact validation error, got %v", unverifiedHostErr)
 	}
 }
 
@@ -999,10 +732,10 @@ func TestRestoreCloseAndDeferErrors(t *testing.T) {
 	}
 
 	closeErrRctx := &restoreExecutionContext{
+		stack: &bundle.Stacks[0],
 		manifest: &archive.Manifest{
 			FilesArchive:     "closed_f.tar.zst",
 			HostFilesArchive: "closed_h.tar.zst",
-			StackDir:         bundle.Stacks[0].StackDir,
 			HostFiles:        []archive.ManifestHostFile{{Path: bundle.Stacks[0].HostFiles[0].Path, Present: true}},
 		},
 		global:    &bundle.Global,
@@ -1032,12 +765,10 @@ func TestRestoreSequenceDeferFileCloseError(t *testing.T) {
 
 	validBytes := encodeSingleTarBytes(t, &tar.Header{Name: "close_defer.txt", Typeflag: tar.TypeReg, Mode: 0o600, Size: 2}, []byte("ok"))
 	validContainer := buildCustomRestoreContainer(t, root, "defer_close.tar", stackName, &bundle, validBytes, nil, nil)
-	var opened archive.Manifest
-	opened.StackDir = bundle.Stacks[0].StackDir
-	opened.StackName = stackName
-	opened.User = config.UserConfig{Name: bundle.Stacks[0].User.Name, UID: bundle.Stacks[0].User.UID, GID: bundle.Stacks[0].User.GID}
-	opened.FilesArchive = archive.StackFilesArchiveName(stackName, "2026-11-16_15-00-00")
-	opened.FilesUncompressedBytes = int64(len(validBytes))
+	opened, verifyErr := archive.VerifyContainer(ctx, validContainer)
+	if verifyErr != nil {
+		t.Fatalf("VerifyContainer: %v", verifyErr)
+	}
 
 	origFileClose := fileClose
 	fileClose = func(f *os.File) error {
@@ -1047,6 +778,7 @@ func TestRestoreSequenceDeferFileCloseError(t *testing.T) {
 		return errors.New("forced defer file close failure")
 	}
 	deferRctx := &restoreExecutionContext{
+		stack:     &bundle.Stacks[0],
 		manifest:  &opened,
 		global:    &bundle.Global,
 		unpackDir: t.TempDir(),

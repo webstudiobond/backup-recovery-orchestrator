@@ -3,7 +3,6 @@ package archive
 import (
 	"archive/tar"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -24,28 +23,10 @@ func validateStackTarStream(ctx context.Context, tr *tar.Reader) (StackTarStats,
 	symlinks := make(map[string]string)
 	var stats StackTarStats
 
-	for {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return StackTarStats{}, fmt.Errorf("context canceled during stack validation: %w", ctxErr)
-		}
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return StackTarStats{}, fmt.Errorf("read stack archive entry: %w", err)
-		}
-		if hdr.Typeflag == tar.TypeDir && path.Clean(hdr.Name) == "." {
-			continue
-		}
-
-		slashRel, pathErr := sanitizeTarMemberPath(hdr.Name)
-		if pathErr != nil {
-			return StackTarStats{}, pathErr
-		}
-		if err := validateStackTarEntry(hdr, tr, slashRel, seen, regBlocks, symlinks, &stats); err != nil {
-			return StackTarStats{}, err
-		}
+	if err := iterateTarEntries(ctx, tr, "stack validation", "stack", func(hdr *tar.Header, slashRel string) error {
+		return validateStackTarEntry(hdr, tr, slashRel, seen, regBlocks, symlinks, &stats)
+	}); err != nil {
+		return StackTarStats{}, err
 	}
 
 	if err := validateArchiveSymlinkGraph(symlinks); err != nil {
@@ -190,29 +171,9 @@ func validateHostTarStream(ctx context.Context, tr *tar.Reader) error {
 	seen := make(map[string]byte)
 	var dummyStats StackTarStats
 
-	for {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("context canceled during host_files validation: %w", ctxErr)
-		}
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read host_files archive entry: %w", err)
-		}
-		if hdr.Typeflag == tar.TypeDir && path.Clean(hdr.Name) == "." {
-			continue
-		}
-
-		slashRel, pathErr := sanitizeTarMemberPath(hdr.Name)
-		if pathErr != nil {
-			return pathErr
-		}
-		if err := validateHostTarEntry(hdr, tr, slashRel, seen, &dummyStats); err != nil {
-			return err
-		}
-	}
+	return iterateTarEntries(ctx, tr, "host_files validation", "host_files", func(hdr *tar.Header, slashRel string) error {
+		return validateHostTarEntry(hdr, tr, slashRel, seen, &dummyStats)
+	})
 }
 
 func validateHostTarEntry(

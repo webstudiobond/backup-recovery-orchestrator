@@ -132,9 +132,6 @@ func toHostFileConfigItems(items []config.HostFileConfig) []HostFileConfigItem {
 	for i := range items {
 		out = append(out, HostFileConfigItem{
 			Path:     items[i].Path,
-			Owner:    items[i].Owner,
-			DirMode:  items[i].DirMode,
-			FileMode: items[i].FileMode,
 			Optional: items[i].Optional,
 		})
 	}

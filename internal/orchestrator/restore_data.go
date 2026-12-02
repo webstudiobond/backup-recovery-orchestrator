@@ -22,33 +22,14 @@ func (o *Orchestrator) restoreHostFiles(ctx context.Context, rctx *restoreExecut
 	if rctx.manifest.HostFilesArchive == "" {
 		return errors.New("manifest missing host_files_archive")
 	}
-	if rctx.hostFile != nil {
-		if err := o.Archive.ExtractValidatedHostArchiveFile(ctx, rctx.hostFile, rctx.manifest.HostFilesArchive, rctx.hostFiles, rctx.hostLimit); err != nil {
-			return fmt.Errorf("extract host_files: %w", err)
-		}
-	} else {
-		hostTar := filepath.Join(rctx.unpackDir, rctx.manifest.HostFilesArchive)
-		limit := effectiveInnerExtractLimit(rctx.manifest.HostFilesUncompressedBytes, globalMaxUncompressedBytes(rctx.global))
-		if err := o.Archive.ExtractHostFilesWithLimits(ctx, hostTar, rctx.hostFiles, limit); err != nil {
-			return fmt.Errorf("extract host_files: %w", err)
-		}
+	if rctx.hostFile == nil {
+		return errors.New("staged host_files archive was not prepared")
+	}
+	if err := o.Archive.ExtractValidatedHostArchiveFile(ctx, rctx.hostFile, rctx.manifest.HostFilesArchive, rctx.hostFiles, rctx.hostLimit, rctx.ownerRemap); err != nil {
+		return fmt.Errorf("extract host_files: %w", err)
 	}
 
-	var hostConfigs []config.HostFileConfig
-	for i := range rctx.manifest.HostFiles {
-		hf := &rctx.manifest.HostFiles[i]
-		if !hf.Present {
-			continue
-		}
-		hostConfigs = append(hostConfigs, config.HostFileConfig{
-			Path:     hf.Path,
-			Owner:    hf.Owner,
-			DirMode:  hf.DirMode,
-			FileMode: hf.FileMode,
-			Optional: hf.Optional,
-		})
-	}
-	if _, err := o.DAC.ApplyHostFiles(ctx, rctx.manifest.User, hostConfigs, false); err != nil {
+	if _, err := o.DAC.ApplyHostFiles(ctx, rctx.stack.User, rctx.hostDAC, false); err != nil {
 		return fmt.Errorf("apply host_files DAC: %w", err)
 	}
 	return nil
@@ -145,66 +126,146 @@ func resolveSafeStackSubdir(absRoot, rawRel string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
-func (o *Orchestrator) restoreDatabaseStep(ctx context.Context, rctx *restoreExecutionContext, databaseID string) error {
+type resolvedRestoreDB struct {
+	cfg  *config.DatabaseConfig
+	meta *archive.ManifestDB
+}
+
+func resolveStepDatabases(stackDBs []config.DatabaseConfig, manifest *archive.Manifest, databaseID string) ([]resolvedRestoreDB, error) {
 	if databaseID == "" {
-		if len(rctx.manifest.Databases) == 0 {
-			return errors.New("no databases recorded in manifest")
+		if len(stackDBs) == 0 {
+			return nil, errors.New("no databases configured for stack")
 		}
-		for i := range rctx.manifest.Databases {
-			if err := o.restoreSingleManifestDB(ctx, rctx, &rctx.manifest.Databases[i]); err != nil {
-				return err
+		out := make([]resolvedRestoreDB, 0, len(stackDBs))
+		for i := range stackDBs {
+			pair, err := matchConfiguredDBToManifest(&stackDBs[i], manifest)
+			if err != nil {
+				return nil, err
 			}
+			out = append(out, pair)
 		}
-		return nil
+		return out, nil
 	}
 
-	dbMeta, ok := findManifestDB(rctx.manifest.Databases, databaseID)
+	dbCfg, ok := findConfiguredDB(stackDBs, databaseID)
 	if !ok {
-		return fmt.Errorf("database_id %q not found in manifest", databaseID)
+		return nil, fmt.Errorf("database_id %q not found in stack configuration", databaseID)
 	}
-	return o.restoreSingleManifestDB(ctx, rctx, &dbMeta)
+	pair, err := matchConfiguredDBToManifest(dbCfg, manifest)
+	if err != nil {
+		return nil, err
+	}
+	return []resolvedRestoreDB{pair}, nil
 }
 
-func (o *Orchestrator) restoreSingleManifestDB(ctx context.Context, rctx *restoreExecutionContext, dbMeta *archive.ManifestDB) error {
-	dbCfg := config.DatabaseConfig{
-		ID:      dbMeta.ID,
-		Driver:  dbMeta.Driver,
-		Service: dbMeta.Service,
-		Host:    dbMeta.Host,
-		DBUser:  dbMeta.DBUser,
-		DBName:  dbMeta.DBName,
-		Secrets: dbMeta.Secrets,
+func matchConfiguredDBToManifest(dbCfg *config.DatabaseConfig, manifest *archive.Manifest) (resolvedRestoreDB, error) {
+	dbMeta, ok := findManifestDB(manifest.Databases, dbCfg.ID)
+	if !ok {
+		return resolvedRestoreDB{}, fmt.Errorf("database_id %q not found in manifest", dbCfg.ID)
 	}
-	dumpPath := filepath.Join(rctx.unpackDir, filepath.FromSlash(dbMeta.ArtifactPath))
-	limit := effectiveInnerExtractLimit(dbMeta.UncompressedBytes, globalMaxUncompressedBytes(rctx.global))
-	if err := o.Database.RestoreFromFileWithLimit(ctx, rctx.manifest.ComposeFile, &dbCfg, dumpPath, limit); err != nil {
-		return fmt.Errorf("import database %q: %w", dbMeta.ID, err)
+	if dbMeta.Driver != dbCfg.Driver {
+		return resolvedRestoreDB{}, fmt.Errorf("database %q driver mismatch: manifest=%q configured=%q", dbCfg.ID, dbMeta.Driver, dbCfg.Driver)
 	}
-	return nil
+	if err := manifest.ValidateArtifactPath(dbMeta.ArtifactPath); err != nil {
+		return resolvedRestoreDB{}, fmt.Errorf("database %q artifact: %w", dbCfg.ID, err)
+	}
+	return resolvedRestoreDB{cfg: dbCfg, meta: dbMeta}, nil
 }
 
-func findManifestDB(dbs []archive.ManifestDB, id string) (archive.ManifestDB, bool) {
+func (o *Orchestrator) restoreDatabaseStep(ctx context.Context, rctx *restoreExecutionContext, databaseID string) error {
+	resolved, err := resolveStepDatabases(rctx.stack.Databases, rctx.manifest, databaseID)
+	if err != nil {
+		return err
+	}
+	unpackRoot, openErr := osOpenRoot(filepath.Clean(rctx.unpackDir))
+	if openErr != nil {
+		return fmt.Errorf("open restore unpack directory %q: %w", rctx.unpackDir, openErr)
+	}
+
+	var stepErr error
+	for i := range resolved {
+		if dbErr := o.restoreSingleStackDB(ctx, rctx, unpackRoot, resolved[i].cfg, resolved[i].meta); dbErr != nil {
+			stepErr = dbErr
+			break
+		}
+	}
+	return errors.Join(stepErr, rootClose(unpackRoot))
+}
+
+func (o *Orchestrator) restoreSingleStackDB(
+	ctx context.Context,
+	rctx *restoreExecutionContext,
+	unpackRoot *os.Root,
+	dbCfg *config.DatabaseConfig,
+	dbMeta *archive.ManifestDB,
+) error {
+	dumpFile, err := unpackRoot.Open(filepath.FromSlash(dbMeta.ArtifactPath))
+	if err != nil {
+		return fmt.Errorf("open staged database dump %q: %w", dbMeta.ArtifactPath, err)
+	}
+	limit := archive.EffectiveInnerLimit(dbMeta.UncompressedBytes, globalMaxUncompressedBytes(rctx.global))
+	importErr := o.Database.RestoreFromOpenFileWithLimit(ctx, rctx.stack.ComposeFile, dbCfg, dumpFile, dbMeta.ArtifactPath, limit)
+	closeErr := fileClose(dumpFile)
+	if importErr != nil {
+		importErr = fmt.Errorf("import database %q: %w", dbCfg.ID, importErr)
+	}
+	if closeErr != nil {
+		closeErr = fmt.Errorf("close staged database dump %q: %w", dbMeta.ArtifactPath, closeErr)
+	}
+	return errors.Join(importErr, closeErr)
+}
+
+func findConfiguredDB(dbs []config.DatabaseConfig, id string) (*config.DatabaseConfig, bool) {
 	for i := range dbs {
 		if dbs[i].ID == id {
-			return dbs[i], true
+			return &dbs[i], true
 		}
 	}
-	return archive.ManifestDB{}, false
+	return nil, false
 }
 
-func resolveHostFileTargets(items []archive.ManifestHostFile, mode string) ([]string, error) {
+func findManifestDB(dbs []archive.ManifestDB, id string) (*archive.ManifestDB, bool) {
+	for i := range dbs {
+		if dbs[i].ID == id {
+			return &dbs[i], true
+		}
+	}
+	return nil, false
+}
+
+func resolveHostFileRestorePlan(
+	configured []config.HostFileConfig,
+	manifestItems []archive.ManifestHostFile,
+	mode string,
+) (tarRels []string, dacItems []config.HostFileConfig, err error) {
 	switch mode {
 	case "", RestoreModeNone:
-		return nil, nil
+		return nil, nil, nil
 	case RestoreModeAll:
-		var rels []string
-		for i := range items {
-			if items[i].Present {
-				rels = append(rels, items[i].TarPath)
-			}
+		byPath := make(map[string]archive.ManifestHostFile, len(manifestItems))
+		for i := range manifestItems {
+			rec := manifestItems[i]
+			byPath[filepath.Clean(rec.Path)] = rec
 		}
-		return rels, nil
+		for i := range configured {
+			item := configured[i]
+			cleanPath := filepath.Clean(item.Path)
+			expectedTarRel := archive.HostPathToTarRel(cleanPath)
+			rec, ok := byPath[cleanPath]
+			if !ok || !rec.Present {
+				if item.Optional {
+					continue
+				}
+				return nil, nil, fmt.Errorf("required host_file %q is not present in archive", cleanPath)
+			}
+			if rec.TarPath != expectedTarRel {
+				return nil, nil, fmt.Errorf("archive host_file %q tar_path %q does not match expected %q", cleanPath, rec.TarPath, expectedTarRel)
+			}
+			tarRels = append(tarRels, expectedTarRel)
+			dacItems = append(dacItems, item)
+		}
+		return tarRels, dacItems, nil
 	default:
-		return nil, fmt.Errorf("unsupported host-files mode %q (expected 'none' or 'all')", mode)
+		return nil, nil, fmt.Errorf("unsupported host-files mode %q (expected 'none' or 'all')", mode)
 	}
 }

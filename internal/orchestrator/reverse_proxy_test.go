@@ -139,7 +139,7 @@ func TestCheckReverseProxySelectionList(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := checkReverseProxySelectionList(tc.requested, tc.available, tc.kind)
+			err := checkReverseProxySelectionList(tc.requested, tc.available, tc.kind, "present in archive manifest")
 			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
@@ -154,10 +154,15 @@ func TestResolveReverseProxySelection(t *testing.T) {
 	t.Parallel()
 
 	domainConf := "res-site.example.com.conf"
-	avail := &config.StackReverseProxyConfig{
+	configured := &config.StackReverseProxyConfig{
 		DomainConfs: []string{domainConf},
 		StreamConfs: []string{"res-stream.example.com.inc"},
 		ACMENames:   []string{"app-cert.example.com"},
+	}
+	avail := &config.StackReverseProxyConfig{
+		DomainConfs: []string{domainConf, "rogue-proxy.example.com.conf"},
+		StreamConfs: configured.StreamConfs,
+		ACMENames:   configured.ACMENames,
 	}
 
 	tests := []struct {
@@ -169,20 +174,21 @@ func TestResolveReverseProxySelection(t *testing.T) {
 		reqCerts    []string
 		wantDomains []string
 	}{
-		{name: "explicit valid", reqDomains: []string{domainConf}, reqStreams: []string{"res-stream.example.com.inc"}, reqCerts: []string{"app-cert.example.com"}, wantDomains: []string{domainConf}},
+		{name: "explicit valid", reqDomains: configured.DomainConfs, reqStreams: configured.StreamConfs, reqCerts: configured.ACMENames, wantDomains: configured.DomainConfs},
 		{name: "missing domain", reqDomains: []string{"notfound-domain.example.com.conf"}, wantErr: "requested reverse-proxy domain"},
+		{name: "unconfigured manifest domain rejected", reqDomains: []string{"rogue-proxy.example.com.conf"}, wantErr: "is not configured for stack"},
 		{name: "missing stream", reqStreams: []string{"notfound-stream.example.com.inc"}, wantErr: "requested reverse-proxy stream"},
 		{name: "missing cert", reqCerts: []string{"notfound-cert.example.com"}, wantErr: "requested reverse-proxy cert"},
 		{name: "mode empty", mode: ""},
 		{name: "mode none", mode: RestoreModeNone},
-		{name: "mode all", mode: RestoreModeAll, wantDomains: []string{domainConf}},
+		{name: "mode all intersects configured and manifest", mode: RestoreModeAll, wantDomains: []string{domainConf}},
 		{name: "unknown mode", mode: "unknown-mode", wantErr: "unsupported reverse-proxy restore mode"},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			sel, err := resolveReverseProxySelection(avail, tc.mode, tc.reqDomains, tc.reqStreams, tc.reqCerts)
+			sel, err := resolveReverseProxySelection(configured, avail, tc.mode, tc.reqDomains, tc.reqStreams, tc.reqCerts)
 			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("expected error %q, got %v", tc.wantErr, err)
 			}

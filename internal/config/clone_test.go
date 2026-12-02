@@ -116,8 +116,7 @@ func buildPopulatedCloneTestBundle() Bundle {
 						Driver:  "postgres",
 						Service: "pg-srv",
 						Secrets: &DBSecretsConfig{
-							Source:   "host",
-							UserFile: "/var/clone/db_user",
+							UserFile: "/run/secrets/db_user",
 						},
 					},
 				},

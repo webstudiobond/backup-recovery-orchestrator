@@ -44,27 +44,40 @@ func (a *Applier) resolveOwner(ownerSpec string, stackUser config.UserConfig) (u
 }
 
 func (a *Applier) resolvePrincipal(token, stackName string, stackID uint32, isUser bool) (int, error) {
-	switch token {
-	case "root":
+	if token == "root" {
 		return 0, nil
-	case "stack":
-		if uint64(stackID) > math.MaxInt || uint64(stackID) > maxIntLimit() {
-			return 0, fmt.Errorf("stack id %d exceeds int range", stackID)
-		}
-		return int(stackID), nil
-	case stackName:
-		if stackID > 0 && uint64(stackID) <= math.MaxInt && uint64(stackID) <= maxIntLimit() {
-			return int(stackID), nil
-		}
 	}
-
+	if token == "stack" {
+		return resolveStackAlias(stackID)
+	}
 	if numeric, err := strconv.ParseUint(token, 10, 32); err == nil {
 		if numeric > math.MaxInt || numeric > maxIntLimit() {
 			return 0, fmt.Errorf("numeric id %d exceeds int range", numeric)
 		}
 		return int(numeric), nil
 	}
+	if token == stackName && stackID > 0 {
+		return convertStackID(stackID)
+	}
 
+	return a.lookupPrincipalByName(token, isUser)
+}
+
+func resolveStackAlias(stackID uint32) (int, error) {
+	if stackID == 0 {
+		return 0, errors.New("stack principal requires non-zero id")
+	}
+	return convertStackID(stackID)
+}
+
+func convertStackID(stackID uint32) (int, error) {
+	if uint64(stackID) > math.MaxInt || uint64(stackID) > maxIntLimit() {
+		return 0, fmt.Errorf("stack id %d exceeds int range", stackID)
+	}
+	return int(stackID), nil
+}
+
+func (a *Applier) lookupPrincipalByName(token string, isUser bool) (int, error) {
 	if isUser {
 		lookup := a.LookupUser
 		if lookup == nil {
@@ -97,8 +110,8 @@ func parseOctalMode(raw string) (os.FileMode, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse octal mode: %w", err)
 	}
-	if parsed > 0o7777 {
-		return 0, errors.New("mode exceeds 07777")
+	if parsed > 0o0777 {
+		return 0, errors.New("mode exceeds 0777")
 	}
 	return os.FileMode(parsed), nil
 }

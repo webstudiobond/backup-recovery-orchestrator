@@ -23,7 +23,7 @@ bro was built to automate backups, disaster recovery, and DAC policy enforcement
 
 Backup & Archival
 - Point-in-time filesystem capture via temporary LVM snapshots without container downtime.
-- Online database streaming with live zstd compression, sourcing credentials from Docker secrets or host files.
+- Online database streaming with live zstd compression, sourcing credentials from Docker secrets.
 - Synchronized capture of reverse-proxy virtual hosts, stream configs, and ACME TLS certificates.
 - Declarative pre-dump, pre-snapshot, and post-snapshot lifecycle hooks.
 - Self-backup of orchestrator configurations, stack profiles, and systemd units.

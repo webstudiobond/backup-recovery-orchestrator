@@ -43,7 +43,7 @@ func validTestGlobalConfig() config.GlobalConfig {
 func validTestStackConfig() config.StackConfig {
 	return config.StackConfig{
 		Name:        "service_stack",
-		User:        config.UserConfig{Name: "app_deployer"},
+		User:        config.UserConfig{Name: "app_deployer", UID: 1001, GID: 1001},
 		StackDir:    "/opt/service",
 		ComposeFile: "/opt/service/docker-compose.yml",
 		ZstdLevel:   3,

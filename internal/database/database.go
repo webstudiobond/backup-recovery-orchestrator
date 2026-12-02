@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
@@ -20,12 +19,6 @@ import (
 type Engine struct {
 	Docker *docker.Client
 	Runner cmdexec.Runner
-}
-
-type resolvedCreds struct {
-	User     string
-	Database string
-	Password string
 }
 
 // NewEngine creates a database engine backed by the given command runner and Docker Compose client.
@@ -237,6 +230,30 @@ func (e *Engine) RestoreFromFileWithLimit(
 		return fmt.Errorf("open database dump %q: %w", dumpPath, err)
 	}
 
+	restoreErr := e.RestoreFromOpenFileWithLimit(ctx, composeFile, db, inFile, dumpPath, maxBytes)
+	closeFileErr := closeFile(inFile)
+	if closeFileErr != nil {
+		closeFileErr = fmt.Errorf("close database dump %q: %w", dumpPath, closeFileErr)
+	}
+	return errors.Join(restoreErr, closeFileErr)
+}
+
+// RestoreFromOpenFileWithLimit decompresses an open zstd database archive up to maxBytes uncompressed and streams it to the container.
+func (e *Engine) RestoreFromOpenFileWithLimit(
+	ctx context.Context,
+	composeFile string,
+	db *config.DatabaseConfig,
+	inFile *os.File,
+	dumpLabel string,
+	maxBytes int64,
+) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("context canceled before restoring database %q: %w", db.ID, err)
+	}
+	if inFile == nil {
+		return fmt.Errorf("database dump file %q must not be nil", dumpLabel)
+	}
+
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
@@ -275,17 +292,18 @@ func (e *Engine) RestoreFromFileWithLimit(
 	}()
 
 	wg.Wait()
-	closeFileErr := closeFile(inFile)
-	if closeFileErr != nil {
-		closeFileErr = fmt.Errorf("close database dump %q: %w", dumpPath, closeFileErr)
-	}
-	return errors.Join(zstdErr, importErr, closeFileErr)
+	return errors.Join(zstdErr, importErr)
 }
 
-const (
-	secretsSourceContainer = "container"
-	secretsSourceHost      = "host"
-)
+func containerSecretsScript(passwordEnvVar, body string) string {
+	return `set -eu
+cr="$(printf '\r')"
+h="$6"
+if [ -n "$1" ]; then u="$(cat "$1")"; u="${u%"$cr"}"; else u="$2"; fi
+if [ -n "$3" ]; then d="$(cat "$3")"; d="${d%"$cr"}"; else d="$4"; fi
+if [ -n "$5" ]; then p="$(cat "$5")"; p="${p%"$cr"}"; export ` + passwordEnvVar + `="$p"; fi
+` + body
+}
 
 type dbDriverOps struct {
 	dump    func(*Engine, context.Context, string, *config.DatabaseConfig, io.Writer) error
@@ -319,13 +337,13 @@ func (e *Engine) execWithSecrets(
 	composeFile string,
 	db *config.DatabaseConfig,
 	containerScript string,
-	passEnvKey string,
-	directCmdBuilder func(creds resolvedCreds) []string,
+	directCmdBuilder func() []string,
 	stdin io.Reader,
 	stdout io.Writer,
 ) error {
-	if db.Secrets != nil && db.Secrets.Source == secretsSourceContainer {
-		args := []string{
+	var args []string
+	if db.Secrets != nil {
+		args = []string{
 			"sh", "-c", containerScript, "_",
 			db.Secrets.UserFile,
 			db.DBUser,
@@ -334,64 +352,12 @@ func (e *Engine) execWithSecrets(
 			db.Secrets.PasswordFile,
 			db.Host,
 		}
-		if err := e.Docker.Exec(ctx, composeFile, db.Service, nil, args, stdin, stdout); err != nil {
-			return fmt.Errorf("docker exec %s (%s): %w", db.Service, db.ID, err)
-		}
-		return nil
+	} else {
+		args = directCmdBuilder()
 	}
 
-	creds, err := readHostCreds(db)
-	if err != nil {
-		return err
-	}
-
-	var env []string
-	if creds.Password != "" {
-		env = []string{passEnvKey + "=" + creds.Password}
-	}
-
-	cmdArgs := directCmdBuilder(creds)
-	if execErr := e.Docker.Exec(ctx, composeFile, db.Service, env, cmdArgs, stdin, stdout); execErr != nil {
-		return fmt.Errorf("docker exec %s (%s): %w", db.Service, db.ID, execErr)
+	if err := e.Docker.Exec(ctx, composeFile, db.Service, nil, args, stdin, stdout); err != nil {
+		return fmt.Errorf("docker exec %s (%s): %w", db.Service, db.ID, err)
 	}
 	return nil
-}
-
-func readHostCreds(db *config.DatabaseConfig) (resolvedCreds, error) {
-	creds := resolvedCreds{
-		User:     db.DBUser,
-		Database: db.DBName,
-	}
-	if db.Secrets == nil || db.Secrets.Source != secretsSourceHost {
-		return creds, nil
-	}
-
-	var err error
-	if db.Secrets.UserFile != "" {
-		creds.User, err = readSecretValue(db.Secrets.UserFile)
-		if err != nil {
-			return resolvedCreds{}, err
-		}
-	}
-	if db.Secrets.DBFile != "" {
-		creds.Database, err = readSecretValue(db.Secrets.DBFile)
-		if err != nil {
-			return resolvedCreds{}, err
-		}
-	}
-	if db.Secrets.PasswordFile != "" {
-		creds.Password, err = readSecretValue(db.Secrets.PasswordFile)
-		if err != nil {
-			return resolvedCreds{}, err
-		}
-	}
-	return creds, nil
-}
-
-func readSecretValue(path string) (string, error) {
-	raw, err := os.ReadFile(filepath.Clean(path))
-	if err != nil {
-		return "", fmt.Errorf("read secret file %q: %w", path, err)
-	}
-	return strings.TrimRight(string(raw), "\r\n"), nil
 }

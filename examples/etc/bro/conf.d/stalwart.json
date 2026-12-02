@@ -25,7 +25,6 @@
       "service": "postgres",
       "host": "/var/run/postgresql",
       "secrets": {
-        "source": "container",
         "user_file": "/run/secrets/db_user",
         "db_file": "/run/secrets/db_name",
         "password_file": "/run/secrets/db_password"

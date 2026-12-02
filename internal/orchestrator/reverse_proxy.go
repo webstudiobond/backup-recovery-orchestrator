@@ -25,16 +25,30 @@ func (s reverseProxySelection) isEmpty() bool {
 	return len(s.Domains) == 0 && len(s.Streams) == 0 && len(s.Certs) == 0
 }
 
-func checkReverseProxySelectionList(requested, available []string, kind string) error {
+func checkReverseProxySelectionList(requested, allowed []string, kind, scope string) error {
 	for _, item := range requested {
-		if !slices.Contains(available, item) {
-			return fmt.Errorf("requested reverse-proxy %s %q is not present in archive manifest", kind, item)
+		if !slices.Contains(allowed, item) {
+			return fmt.Errorf("requested reverse-proxy %s %q is not %s", kind, item, scope)
 		}
 	}
 	return nil
 }
 
+func intersectReverseProxyAssets(configured, avail []string) []string {
+	if len(configured) == 0 || len(avail) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(configured), len(avail)))
+	for _, item := range configured {
+		if slices.Contains(avail, item) && !slices.Contains(out, item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func resolveReverseProxySelection(
+	configured *config.StackReverseProxyConfig,
 	avail *config.StackReverseProxyConfig,
 	mode string,
 	reqDomains []string,
@@ -42,20 +56,7 @@ func resolveReverseProxySelection(
 	reqCerts []string,
 ) (reverseProxySelection, error) {
 	if len(reqDomains) > 0 || len(reqStreams) > 0 || len(reqCerts) > 0 {
-		if err := checkReverseProxySelectionList(reqDomains, avail.DomainConfs, "domain"); err != nil {
-			return reverseProxySelection{}, err
-		}
-		if err := checkReverseProxySelectionList(reqStreams, avail.StreamConfs, "stream"); err != nil {
-			return reverseProxySelection{}, err
-		}
-		if err := checkReverseProxySelectionList(reqCerts, avail.ACMENames, "cert"); err != nil {
-			return reverseProxySelection{}, err
-		}
-		return reverseProxySelection{
-			Domains: slices.Clone(reqDomains),
-			Streams: slices.Clone(reqStreams),
-			Certs:   slices.Clone(reqCerts),
-		}, nil
+		return resolveExplicitReverseProxySelection(configured, avail, reqDomains, reqStreams, reqCerts)
 	}
 
 	switch mode {
@@ -63,13 +64,45 @@ func resolveReverseProxySelection(
 		return reverseProxySelection{}, nil
 	case RestoreModeAll:
 		return reverseProxySelection{
-			Domains: slices.Clone(avail.DomainConfs),
-			Streams: slices.Clone(avail.StreamConfs),
-			Certs:   slices.Clone(avail.ACMENames),
+			Domains: intersectReverseProxyAssets(configured.DomainConfs, avail.DomainConfs),
+			Streams: intersectReverseProxyAssets(configured.StreamConfs, avail.StreamConfs),
+			Certs:   intersectReverseProxyAssets(configured.ACMENames, avail.ACMENames),
 		}, nil
 	default:
 		return reverseProxySelection{}, fmt.Errorf("unsupported reverse-proxy restore mode %q (expected 'none' or 'all')", mode)
 	}
+}
+
+func resolveExplicitReverseProxySelection(
+	configured *config.StackReverseProxyConfig,
+	avail *config.StackReverseProxyConfig,
+	reqDomains []string,
+	reqStreams []string,
+	reqCerts []string,
+) (reverseProxySelection, error) {
+	checks := []struct {
+		kind       string
+		requested  []string
+		avail      []string
+		configured []string
+	}{
+		{kind: "domain", requested: reqDomains, avail: avail.DomainConfs, configured: configured.DomainConfs},
+		{kind: "stream", requested: reqStreams, avail: avail.StreamConfs, configured: configured.StreamConfs},
+		{kind: "cert", requested: reqCerts, avail: avail.ACMENames, configured: configured.ACMENames},
+	}
+	for _, chk := range checks {
+		if err := checkReverseProxySelectionList(chk.requested, chk.avail, chk.kind, "present in archive manifest"); err != nil {
+			return reverseProxySelection{}, err
+		}
+		if err := checkReverseProxySelectionList(chk.requested, chk.configured, chk.kind, "configured for stack"); err != nil {
+			return reverseProxySelection{}, err
+		}
+	}
+	return reverseProxySelection{
+		Domains: slices.Clone(reqDomains),
+		Streams: slices.Clone(reqStreams),
+		Certs:   slices.Clone(reqCerts),
+	}, nil
 }
 
 func deployReverseProxyWithRollback(

@@ -118,8 +118,8 @@ func writeFixtureConfig(t *testing.T, root string) string {
 
 	homeDir := filepath.Join(root, "home")
 	alphaHome := filepath.Join(homeDir, "app-alpha")
-	rootHome := filepath.Join(homeDir, "app-root")
-	for _, dir := range []string{alphaHome, rootHome} {
+	betaHome := filepath.Join(homeDir, "app-beta")
+	for _, dir := range []string{alphaHome, betaHome} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatalf("mkdir home: %v", err)
 		}
@@ -174,9 +174,9 @@ func writeFixtureConfig(t *testing.T, root string) string {
 		t.Fatalf("write stack: %v", err)
 	}
 
-	rootStackJSON := `{"extends":"base","user":{"name":"root","uid":0,"gid":0},"stack_dir":"` + rootHome + `"}`
-	if err := os.WriteFile(filepath.Join(confDir, "app-root.json"), []byte(rootStackJSON), 0o600); err != nil {
-		t.Fatalf("write root stack: %v", err)
+	betaStackJSON := `{"extends":"base","user":{"name":"app-user","uid":1011,"gid":1011},"stack_dir":"` + betaHome + `","reverse_proxy":{"domain_confs":["beta.example.com.conf"]}}`
+	if err := os.WriteFile(filepath.Join(confDir, "app-beta.json"), []byte(betaStackJSON), 0o600); err != nil {
+		t.Fatalf("write beta stack: %v", err)
 	}
 
 	reverseProxyStackJSON := `{"enabled":false,"user":{"name":"angie","uid":1001,"gid":1001},"stack_dir":"` + filepath.Join(homeDir, "angie") + `","reverse_proxy_provider":{"type":"angie","service_name":"angie","certs_dir":"data/certs","domains_dir":"data/conf.d/domains","stream_dir":"data/conf.d/stream"}}`

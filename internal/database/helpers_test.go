@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"testing"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 )
@@ -100,23 +98,6 @@ func containsArgFragment(calls []dbCall, needle string) bool {
 		}
 	}
 	return false
-}
-
-func writeHostSecretFixtures(t *testing.T, secretDir string) (userFile, dbFile, authFile string) {
-	t.Helper()
-	userFile = filepath.Join(secretDir, "user")
-	dbFile = filepath.Join(secretDir, "db")
-	authFile = filepath.Join(secretDir, "auth")
-	for path, val := range map[string]string{
-		userFile: "appuser\n",
-		dbFile:   "appdb\n",
-		authFile: "s3cr3t\n",
-	} {
-		if err := os.WriteFile(path, []byte(val), 0o600); err != nil {
-			t.Fatalf("write host secret %q: %v", path, err)
-		}
-	}
-	return userFile, dbFile, authFile
 }
 
 type mockPipeReader struct {

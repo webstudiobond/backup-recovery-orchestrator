@@ -26,6 +26,10 @@ func TestArchiveHostAndSelfBackupModes(t *testing.T) {
 	if err := os.WriteFile(realUnit, []byte("[Unit]\nDescription=bro\n"), 0o600); err != nil {
 		t.Fatalf("write realUnit: %v", err)
 	}
+	fixedMtime := time.Unix(1700000123, 0).UTC()
+	if err := os.Chtimes(realUnit, fixedMtime, fixedMtime); err != nil {
+		t.Fatalf("chtimes realUnit: %v", err)
+	}
 	symToUnit := filepath.Join(root, "bro-link.service")
 	if err := os.Symlink(realUnit, symToUnit); err != nil {
 		t.Fatalf("symlink symToUnit: %v", err)
@@ -55,7 +59,7 @@ func TestArchiveHostAndSelfBackupModes(t *testing.T) {
 
 	if _, fifoErr := engine.ArchiveHostFilesWithLimits(ctx, []config.HostFileConfig{
 		{Path: fifoPath},
-	}, 6, hostOut, 1<<20); fifoErr == nil || !strings.Contains(fifoErr.Error(), "must be a regular file or directory") {
+	}, 6, hostOut, 1<<20); fifoErr == nil || !strings.Contains(fifoErr.Error(), "must be a regular file") {
 		t.Fatalf("expected host_files fifo rejection, got %v", fifoErr)
 	}
 
@@ -63,6 +67,42 @@ func TestArchiveHostAndSelfBackupModes(t *testing.T) {
 		{Path: filepath.Join(root, "absent_parent", "opt.conf"), Optional: true},
 	}, 6, hostOut, 1<<20); optParentMissing != nil {
 		t.Fatalf("expected optional missing parent allowed, got %v", optParentMissing)
+	}
+}
+
+func TestArchiveHostFilesNonRegularAndSelfBackupFIFO(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	subDir := filepath.Join(root, "host_dir")
+	if err := os.Mkdir(subDir, 0o750); err != nil {
+		t.Fatalf("mkdir host_dir: %v", err)
+	}
+	fifoPath := filepath.Join(root, "self.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	engine := NewEngine(&fakeArchiveRunner{})
+	hostOut := filepath.Join(root, "host-nonreg.tar.zst")
+	if _, dirErr := engine.ArchiveHostFilesWithLimits(ctx, []config.HostFileConfig{
+		{Path: subDir},
+	}, 6, hostOut, 1<<20); dirErr == nil || !strings.Contains(dirErr.Error(), "must be a regular file") {
+		t.Fatalf("expected host_files directory rejection, got %v", dirErr)
+	}
+	if _, selfFifoErr := engine.ArchiveSelfBackupFilesWithLimits(ctx, []config.HostFileConfig{
+		{Path: fifoPath},
+	}, 6, hostOut, 1<<20); selfFifoErr == nil || !strings.Contains(selfFifoErr.Error(), "must be a regular file or directory") {
+		t.Fatalf("expected selfbackup required fifo rejection, got %v", selfFifoErr)
+	}
+
+	dirTar := makeCustomTarBytes(t, []customTarEntry{
+		{header: &tar.Header{Name: "etc/bro", Mode: 0o4750, Typeflag: tar.TypeDir}},
+	})
+	var sanitizedBuf bytes.Buffer
+	if warnings, sanErr := sanitizeHostTarStream(ctx, root, bytes.NewReader(dirTar), &sanitizedBuf, true); sanErr != nil || len(warnings) != 0 {
+		t.Fatalf("expected selfbackup TypeDir preserved without warnings, got warnings=%v err=%v", warnings, sanErr)
 	}
 }
 
@@ -74,6 +114,10 @@ func TestArchiveSelfBackupMode(t *testing.T) {
 	realUnit := filepath.Join(root, "real-bro.service")
 	if err := os.WriteFile(realUnit, []byte("[Unit]\nDescription=bro\n"), 0o600); err != nil {
 		t.Fatalf("write realUnit: %v", err)
+	}
+	fixedMtime := time.Unix(1700000123, 0).UTC()
+	if err := os.Chtimes(realUnit, fixedMtime, fixedMtime); err != nil {
+		t.Fatalf("chtimes realUnit: %v", err)
 	}
 	symToUnit := filepath.Join(root, "bro-link.service")
 	if err := os.Symlink(realUnit, symToUnit); err != nil {

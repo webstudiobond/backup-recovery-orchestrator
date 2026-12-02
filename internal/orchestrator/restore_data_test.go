@@ -23,10 +23,10 @@ func TestRestoreHostFilesAndErrors(t *testing.T) {
 	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
 
 	rctx := &restoreExecutionContext{
-		manifest: &archive.Manifest{
-			StackName: "app-hf",
-			User:      config.UserConfig{Name: "app-hf", UID: 1010, GID: 1010},
+		stack: &config.StackConfig{
+			User: config.UserConfig{Name: "app-hf", UID: 1010, GID: 1010},
 		},
+		manifest: &archive.Manifest{},
 	}
 
 	if err := orch.restoreHostFiles(ctx, rctx); err != nil {
@@ -44,9 +44,12 @@ func TestRestoreHostFilesAndErrors(t *testing.T) {
 	if tarErr != nil {
 		t.Fatalf("makeFakeOrchTarBytes: %v", tarErr)
 	}
-	if err := os.WriteFile(filepath.Join(root, "host_files.tar.zst"), tarBytes, 0o600); err != nil {
-		t.Fatalf("write host_files.tar.zst: %v", err)
+	if err := orch.restoreHostFiles(ctx, rctx); err == nil || !strings.Contains(err.Error(), "staged host_files archive was not prepared") {
+		t.Fatalf("expected unprepared host_files archive error, got %v", err)
 	}
+	rctx.hostFile = openTestHostArchive(t, root, rctx.manifest.HostFilesArchive, tarBytes)
+	rctx.hostLimit = 1 << 20
+
 	failRunner := &fakeOrchRunner{failMatch: "zstd -dc"}
 	failOrch := newTestOrchestrator(failRunner, pPath, gPath, nil)
 	if err := failOrch.restoreHostFiles(ctx, rctx); err == nil || !strings.Contains(err.Error(), "extract host_files") {
@@ -58,9 +61,8 @@ func TestRestoreHostFilesAndErrors(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	rctx.manifest.HostFiles = []archive.ManifestHostFile{
-		{Path: "/etc/logrotate.d/absent", Present: false},
-		{Path: realFile, Present: true, Owner: "unknown-user", FileMode: "0600"},
+	rctx.hostDAC = []config.HostFileConfig{
+		{Path: realFile, Owner: "unknown-user", FileMode: "0600"},
 	}
 	dacErrOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
 	dacErrOrch.DAC = &dac.Applier{
@@ -70,11 +72,37 @@ func TestRestoreHostFilesAndErrors(t *testing.T) {
 		t.Fatalf("expected apply host_files DAC error, got %v", err)
 	}
 
-	rctx.manifest.HostFiles[1].Owner = ""
+	rctx.hostDAC[0].Owner = ""
 	okOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
 	if err := okOrch.restoreHostFiles(ctx, rctx); err != nil {
 		t.Fatalf("expected success, got %v", err)
 	}
+}
+
+func openTestHostArchive(t *testing.T, dir, name string, payload []byte) *os.File {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), payload, 0o600); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	rootFS, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	t.Cleanup(func() {
+		if cErr := rootFS.Close(); cErr != nil {
+			t.Errorf("close rootFS: %v", cErr)
+		}
+	})
+	f, openErr := rootFS.Open(name)
+	if openErr != nil {
+		t.Fatalf("open %s: %v", name, openErr)
+	}
+	t.Cleanup(func() {
+		if cErr := f.Close(); cErr != nil {
+			t.Errorf("close %s: %v", name, cErr)
+		}
+	})
+	return f
 }
 
 func TestMoveStackContentsValidation(t *testing.T) {
@@ -404,89 +432,293 @@ func TestRestoreDatabaseStep(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	pPath, gPath := writeFakeAccounts(t, root, "app-db")
-	okRunner := &fakeOrchRunner{}
-	okOrch := newTestOrchestrator(okRunner, pPath, gPath, nil)
-	failRunner := &fakeOrchRunner{failMatch: "docker"}
-	failOrch := newTestOrchestrator(failRunner, pPath, gPath, nil)
-
-	rctx := &restoreExecutionContext{
-		manifest: &archive.Manifest{
-			StackName:   "app-db",
-			ComposeFile: filepath.Join(root, "docker-compose.yaml"),
-		},
-		unpackDir: root,
-	}
-
-	if err := okOrch.restoreDatabaseStep(ctx, rctx, ""); err == nil || !strings.Contains(err.Error(), "no databases recorded in manifest") {
-		t.Fatalf("expected no databases error, got %v", err)
-	}
+	okOrch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
+	failOrch := newTestOrchestrator(&fakeOrchRunner{failMatch: "docker"}, pPath, gPath, nil)
 
 	dumpFile := filepath.Join(root, "db_main.sql.zst")
 	if err := os.WriteFile(dumpFile, []byte("DUMP"), 0o600); err != nil {
 		t.Fatalf("write dump: %v", err)
 	}
 
-	dbMeta := archive.ManifestDB{
-		ID:           "db_main",
-		Driver:       "mariadb",
-		Service:      "pg",
-		ArtifactPath: "db_main.sql.zst",
+	cases := []struct {
+		orch         *Orchestrator
+		name         string
+		stepDBID     string
+		manDriver    string
+		manPath      string
+		digestKey    string
+		wantErr      string
+		hasStackDB   bool
+		explicitDBID bool
+		omitManifest bool
+	}{
+		{
+			orch:    okOrch,
+			name:    "no configured databases",
+			wantErr: "no databases configured for stack",
+		},
+		{
+			orch:       okOrch,
+			name:       "unknown step database_id",
+			hasStackDB: true,
+			stepDBID:   "nonexistent",
+			wantErr:    "not found in stack configuration",
+		},
+		{
+			orch:         okOrch,
+			name:         "missing manifest db",
+			hasStackDB:   true,
+			explicitDBID: true,
+			omitManifest: true,
+			wantErr:      "not found in manifest",
+		},
+		{
+			orch:         okOrch,
+			name:         "mismatched driver",
+			hasStackDB:   true,
+			explicitDBID: true,
+			manDriver:    "postgres",
+			wantErr:      "driver mismatch",
+		},
+		{
+			orch:         okOrch,
+			name:         "empty manifest driver rejected",
+			hasStackDB:   true,
+			explicitDBID: true,
+			manDriver:    "empty",
+			wantErr:      "configured=",
+		},
+		{
+			orch:         okOrch,
+			name:         "unsafe artifact path",
+			hasStackDB:   true,
+			explicitDBID: true,
+			manPath:      "../escape.sql.zst",
+			wantErr:      "unsafe artifact path",
+		},
+		{
+			orch:         okOrch,
+			name:         "manifest file path rejected",
+			hasStackDB:   true,
+			explicitDBID: true,
+			manPath:      "manifest.json",
+			wantErr:      "cannot reference manifest file",
+		},
+		{
+			orch:         okOrch,
+			name:         "empty artifacts rejected",
+			hasStackDB:   true,
+			explicitDBID: true,
+			digestKey:    "none",
+			wantErr:      "missing from verified manifest digests",
+		},
+		{
+			orch:         okOrch,
+			name:         "digest missing artifact",
+			hasStackDB:   true,
+			explicitDBID: true,
+			digestKey:    "other.sql.zst",
+			wantErr:      "missing from verified manifest digests",
+		},
+		{
+			orch:       failOrch,
+			name:       "import error on empty step db_id",
+			hasStackDB: true,
+			wantErr:    "import database",
+		},
+		{
+			orch:       okOrch,
+			name:       "import success on empty step db_id",
+			hasStackDB: true,
+		},
+		{
+			orch:         okOrch,
+			name:         "import success on explicit step db_id",
+			hasStackDB:   true,
+			explicitDBID: true,
+		},
 	}
-	rctx.manifest.Databases = []archive.ManifestDB{dbMeta}
 
-	if err := okOrch.restoreDatabaseStep(ctx, rctx, "nonexistent"); err == nil || !strings.Contains(err.Error(), "not found in manifest") {
-		t.Fatalf("expected database_id not found error, got %v", err)
+	composeFile := filepath.Join(root, "docker-compose.yaml")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				stackDBs []config.DatabaseConfig
+				manDBs   []archive.ManifestDB
+				stepID   = tc.stepDBID
+			)
+			if tc.hasStackDB {
+				stackDBs = []config.DatabaseConfig{{ID: "db_main", Driver: "mariadb", Service: "pg"}}
+				if tc.explicitDBID {
+					stepID = stackDBs[0].ID
+				}
+				if !tc.omitManifest {
+					driver := defaultTestString(tc.manDriver, "mariadb")
+					if tc.manDriver == "empty" {
+						driver = ""
+					}
+					manDBs = []archive.ManifestDB{{
+						ID:           stackDBs[0].ID,
+						Driver:       driver,
+						ArtifactPath: defaultTestString(tc.manPath, "db_main.sql.zst"),
+					}}
+				}
+			}
+			rctx := &restoreExecutionContext{
+				stack: &config.StackConfig{
+					ComposeFile: composeFile,
+					Databases:   stackDBs,
+				},
+				manifest: &archive.Manifest{
+					Databases: manDBs,
+					Artifacts: buildTestDBArtifacts(tc.digestKey),
+				},
+				unpackDir: root,
+			}
+			assertContainsErr(t, tc.orch.restoreDatabaseStep(ctx, rctx, stepID), tc.wantErr)
+		})
 	}
 
-	if err := failOrch.restoreDatabaseStep(ctx, rctx, ""); err == nil || !strings.Contains(err.Error(), "import database") {
-		t.Fatalf("expected import database error on empty ID, got %v", err)
+	missingUnpackRctx := &restoreExecutionContext{
+		stack:     &config.StackConfig{ComposeFile: composeFile, Databases: []config.DatabaseConfig{{ID: "db_open", Driver: "wp-cli", Service: "pg"}}},
+		manifest:  &archive.Manifest{Databases: []archive.ManifestDB{{ID: "db_open", Driver: "wp-cli", ArtifactPath: "missing.sql.zst"}}, Artifacts: map[string]string{"missing.sql.zst": "hash_open"}},
+		unpackDir: filepath.Join(root, "absent-unpack"),
 	}
+	assertContainsErr(t, okOrch.restoreDatabaseStep(ctx, missingUnpackRctx, "db_open"), "open restore unpack directory")
 
-	if err := okOrch.restoreDatabaseStep(ctx, rctx, ""); err != nil {
-		t.Fatalf("expected import database success on empty ID, got %v", err)
+	missingDumpRctx := &restoreExecutionContext{
+		stack:     missingUnpackRctx.stack,
+		manifest:  missingUnpackRctx.manifest,
+		unpackDir: root,
 	}
+	assertContainsErr(t, okOrch.restoreDatabaseStep(ctx, missingDumpRctx, "db_open"), "open staged database dump")
+}
 
-	if err := okOrch.restoreDatabaseStep(ctx, rctx, "db_main"); err != nil {
-		t.Fatalf("expected import database success on explicit ID, got %v", err)
+func defaultTestString(val, fallback string) string {
+	if val == "" {
+		return fallback
+	}
+	return val
+}
+
+func buildTestDBArtifacts(digestKey string) map[string]string {
+	switch digestKey {
+	case "none":
+		return nil
+	case "":
+		return map[string]string{"db_main.sql.zst": "abcd"}
+	default:
+		return map[string]string{digestKey: "abcd"}
 	}
 }
 
-func TestFindManifestDBAndHostTargets(t *testing.T) {
+func assertContainsErr(t *testing.T, err error, wantErr string) {
+	t.Helper()
+	if wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr)) {
+		t.Fatalf("expected error containing %q, got %v", wantErr, err)
+	}
+	if wantErr == "" && err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestFindManifestDB(t *testing.T) {
 	t.Parallel()
 
 	dbs := []archive.ManifestDB{
 		{ID: "primary", Driver: "mariadb"},
 		{ID: "secondary", Driver: "redis"},
 	}
+	for _, tc := range []struct {
+		id     string
+		driver string
+		wantOK bool
+	}{
+		{id: "secondary", driver: "redis", wantOK: true},
+		{id: "missing_db", wantOK: false},
+	} {
+		got, ok := findManifestDB(dbs, tc.id)
+		if ok != tc.wantOK || (tc.wantOK && got.Driver != tc.driver) {
+			t.Fatalf("findManifestDB(%q) = (%+v, %v), want ok=%v driver=%q", tc.id, got, ok, tc.wantOK, tc.driver)
+		}
+	}
+}
 
-	got, ok := findManifestDB(dbs, "secondary")
-	if !ok || got.Driver != "redis" {
-		t.Fatalf("expected secondary found, got ok=%v, db=%+v", ok, got)
+func TestResolveHostFileRestorePlan(t *testing.T) {
+	t.Parallel()
+
+	appConf := config.HostFileConfig{Path: "/etc/conf.d/custom-app.conf", Owner: "root:stack", FileMode: "0640"}
+	optConf := config.HostFileConfig{Path: "/etc/opt/optional.conf", Optional: true}
+	reqConf := config.HostFileConfig{Path: "/etc/conf.d/required.conf", Optional: false}
+	manApp := archive.ManifestHostFile{Path: appConf.Path, TarPath: "etc/conf.d/custom-app.conf", Present: true}
+	manRogue := archive.ManifestHostFile{Path: "/etc/cron.d/unmanaged", TarPath: "etc/cron.d/unmanaged", Present: true}
+	manOptMissing := archive.ManifestHostFile{Path: optConf.Path, TarPath: "etc/opt/optional.conf", Present: false}
+	manBadTar := archive.ManifestHostFile{Path: appConf.Path, TarPath: "etc/other.conf", Present: true}
+
+	cases := []struct {
+		name       string
+		mode       string
+		wantErr    string
+		wantRels   []string
+		configured []config.HostFileConfig
+		items      []archive.ManifestHostFile
+	}{
+		{
+			name:       "empty mode",
+			configured: []config.HostFileConfig{appConf, optConf},
+			items:      []archive.ManifestHostFile{manApp, manRogue, manOptMissing},
+		},
+		{
+			name:       "all mode filters rogue and absent optional",
+			mode:       RestoreModeAll,
+			configured: []config.HostFileConfig{appConf, optConf},
+			items:      []archive.ManifestHostFile{manApp, manRogue, manOptMissing},
+			wantRels:   []string{"etc/conf.d/custom-app.conf"},
+		},
+		{
+			name:       "required missing error",
+			mode:       RestoreModeAll,
+			configured: []config.HostFileConfig{reqConf},
+			items:      []archive.ManifestHostFile{manApp},
+			wantErr:    "is not present in archive",
+		},
+		{
+			name:       "tar path mismatch error",
+			mode:       RestoreModeAll,
+			configured: []config.HostFileConfig{appConf},
+			items:      []archive.ManifestHostFile{manBadTar},
+			wantErr:    "does not match expected",
+		},
+		{
+			name:    "unsupported mode",
+			mode:    "unsupported_mode",
+			wantErr: "unsupported host-files mode",
+		},
 	}
 
-	_, notFound := findManifestDB(dbs, "missing_db")
-	if notFound {
-		t.Fatal("expected missing_db not found")
-	}
-
-	items := []archive.ManifestHostFile{
-		{TarPath: "etc/conf.d", Present: true},
-		{TarPath: "etc/absent.d", Present: false},
-	}
-
-	relsNone, errNone := resolveHostFileTargets(items, "")
-	if errNone != nil || relsNone != nil {
-		t.Fatalf("expected nil for empty mode, got %v, err=%v", relsNone, errNone)
-	}
-
-	relsAll, errAll := resolveHostFileTargets(items, RestoreModeAll)
-	if errAll != nil || len(relsAll) != 1 || relsAll[0] != "etc/conf.d" {
-		t.Fatalf("expected 1 item for RestoreModeAll, got %+v, err=%v", relsAll, errAll)
-	}
-
-	_, errUnknown := resolveHostFileTargets(items, "unsupported_mode")
-	if errUnknown == nil || !strings.Contains(errUnknown.Error(), "unsupported host-files mode") {
-		t.Fatalf("expected unsupported host-files mode error, got %v", errUnknown)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rels, dacItems, err := resolveHostFileRestorePlan(tc.configured, tc.items, tc.mode)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(rels) != len(tc.wantRels) || len(dacItems) != len(tc.wantRels) {
+				t.Fatalf("expected %d items, got rels=%+v dac=%+v", len(tc.wantRels), rels, dacItems)
+			}
+			for i := range tc.wantRels {
+				if rels[i] != tc.wantRels[i] {
+					t.Fatalf("rels[%d] = %q, want %q", i, rels[i], tc.wantRels[i])
+				}
+			}
+		})
 	}
 }
 
@@ -518,5 +750,41 @@ func TestMoveStackContentsCloseAndStatErrors(t *testing.T) {
 	rootStat = origStat
 	if errStat == nil || !strings.Contains(errStat.Error(), "stat source directory") {
 		t.Fatalf("expected stat source directory error, got %v", errStat)
+	}
+}
+
+func TestRestoreSingleStackDBCloseError(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-db-close"
+	bundle := buildTestBundle(t, root, stackName)
+	dbCfg := bundle.Stacks[0].Databases[0]
+	if err := os.WriteFile(filepath.Join(root, "db_close.sql.zst"), []byte("DUMP"), 0o600); err != nil {
+		t.Fatalf("write dump: %v", err)
+	}
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
+
+	origFileClose := fileClose
+	fileClose = func(f *os.File) error {
+		if closeErr := f.Close(); closeErr != nil {
+			return closeErr
+		}
+		return errors.New("forced staged dump close error")
+	}
+	t.Cleanup(func() {
+		fileClose = origFileClose
+	})
+
+	rctx := &restoreExecutionContext{
+		stack: &bundle.Stacks[0],
+		manifest: &archive.Manifest{
+			Databases: []archive.ManifestDB{{ID: dbCfg.ID, Driver: dbCfg.Driver, ArtifactPath: "db_close.sql.zst"}},
+			Artifacts: map[string]string{"db_close.sql.zst": "hash_close"},
+		},
+		unpackDir: root,
+	}
+	if err := orch.restoreDatabaseStep(ctx, rctx, dbCfg.ID); err == nil || !strings.Contains(err.Error(), "close staged database dump") {
+		t.Fatalf("expected close staged database dump error, got %v", err)
 	}
 }

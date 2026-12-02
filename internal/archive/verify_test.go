@@ -658,13 +658,13 @@ func TestVerifyLimitsSparseDupAndInnerErrors(t *testing.T) {
 		t.Fatalf("unexpected explicit ContainerLimitsFromConfig: %+v", got)
 	}
 
-	if got := effectiveInnerVerifyLimit(100, 1024); got != 100 {
+	if got := EffectiveInnerLimit(100, 1024); got != 100 {
 		t.Fatalf("expected declared limit 100, got %d", got)
 	}
-	if got := effectiveInnerVerifyLimit(0, 1024); got != 1024 {
+	if got := EffectiveInnerLimit(0, 1024); got != 1024 {
 		t.Fatalf("expected fallback limit 1024, got %d", got)
 	}
-	if got := effectiveInnerVerifyLimit(2048, 1024); got != 1024 {
+	if got := EffectiveInnerLimit(2048, 1024); got != 1024 {
 		t.Fatalf("expected clamped limit 1024, got %d", got)
 	}
 

@@ -46,22 +46,85 @@ func ValidateHostFiles(items []config.HostFileConfig) error {
 		}
 		seen[cleaned] = struct{}{}
 
-		if err := validateDACAttributes(fmt.Sprintf("host_files[%d]", idx), item.Owner, item.DirMode, item.FileMode, false); err != nil {
+		if err := validateDACAttributes(fmt.Sprintf("host_files[%d]", idx), item.Owner, "", item.FileMode, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+var protectedHostSubtrees = []string{
+	"/proc",
+	"/sys",
+	"/dev",
+	"/run",
+	"/var/run",
+	"/var/lock",
+	"/boot",
+	"/root",
+	"/etc/sudoers.d",
+	"/etc/bro",
+	"/etc/ld.so.conf.d",
+	"/etc/systemd/system/bro-full.service.d",
+	"/etc/systemd/system/bro-full.timer.d",
+	"/etc/pam.d",
+	"/etc/ssh",
+	"/etc/cron.hourly",
+	"/etc/cron.daily",
+	"/etc/cron.weekly",
+	"/etc/cron.monthly",
+	"/var/spool/cron",
+	"/bin",
+	"/sbin",
+	"/lib",
+	"/lib32",
+	"/lib64",
+	"/libx32",
+	"/usr/bin",
+	"/usr/sbin",
+	"/usr/lib",
+	"/usr/lib32",
+	"/usr/lib64",
+	"/usr/libx32",
+	"/usr/libexec",
+}
+
 func isProtectedHostPath(cleanPath string) bool {
+	return isProtectedHostContainerDir(cleanPath) || isProtectedHostExactFile(cleanPath) || isProtectedHostSubtree(cleanPath)
+}
+
+func isProtectedHostContainerDir(cleanPath string) bool {
 	switch cleanPath {
-	case "/", "/etc", "/usr", "/usr/local", "/usr/local/bin", "/usr/local/sbin",
-		"/var", "/boot", "/proc", "/sys", "/dev", "/run",
-		"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d":
+	case "/", "/etc", "/etc/cron.d", "/etc/logrotate.d", "/etc/systemd", "/etc/systemd/system",
+		"/etc/default", "/etc/sysctl.d", "/usr", "/usr/local", "/usr/local/bin", "/usr/local/sbin",
+		"/var", "/opt", "/home", "/srv", "/mnt", "/media":
 		return true
 	default:
-		return strings.HasPrefix(cleanPath, "/etc/sudoers.d/")
+		return false
 	}
+}
+
+func isProtectedHostExactFile(cleanPath string) bool {
+	switch cleanPath {
+	case "/etc/passwd", "/etc/passwd-", "/etc/shadow", "/etc/shadow-",
+		"/etc/group", "/etc/group-", "/etc/gshadow", "/etc/gshadow-",
+		"/etc/subuid", "/etc/subgid", "/etc/subuid-", "/etc/subgid-",
+		"/etc/sudoers", "/etc/ld.so.preload", "/etc/ld.so.conf",
+		"/etc/nsswitch.conf", "/etc/crontab", "/etc/fstab", "/etc/crypttab",
+		"/etc/systemd/system/bro-full.service", "/etc/systemd/system/bro-full.timer":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedHostSubtree(cleanPath string) bool {
+	for _, prefix := range protectedHostSubtrees {
+		if cleanPath == prefix || strings.HasPrefix(cleanPath, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func validateDACAttributes(label, owner, dirMode, fileMode string, requireOne bool) error {

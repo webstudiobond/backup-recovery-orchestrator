@@ -194,10 +194,10 @@ func (a *Applier) ApplyHostFiles(ctx context.Context, stackUser config.UserConfi
 	changes := make([]Change, 0, len(items))
 	for i := range items {
 		item := &items[i]
-		if item.Owner == "" && item.DirMode == "" && item.FileMode == "" {
+		if item.Owner == "" && item.FileMode == "" {
 			continue
 		}
-		applied, err := a.applyHostFileItem(ctx, stackUser, item, dryRun)
+		applied, err := a.applyHostFileItem(stackUser, item, dryRun)
 		if err != nil {
 			return nil, fmt.Errorf("apply host_files DAC for %q: %w", item.Path, err)
 		}
@@ -206,7 +206,7 @@ func (a *Applier) ApplyHostFiles(ctx context.Context, stackUser config.UserConfi
 	return changes, nil
 }
 
-func (a *Applier) applyHostFileItem(ctx context.Context, stackUser config.UserConfig, item *config.HostFileConfig, dryRun bool) ([]Change, error) {
+func (a *Applier) applyHostFileItem(stackUser config.UserConfig, item *config.HostFileConfig, dryRun bool) ([]Change, error) {
 	cleanPath := filepath.Clean(item.Path)
 	parentDir := filepath.Dir(cleanPath)
 	baseName := filepath.Base(cleanPath)
@@ -217,27 +217,46 @@ func (a *Applier) applyHostFileItem(ctx context.Context, stackUser config.UserCo
 	parentRoot, openErr := openRoot(parentDir)
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) && item.Optional {
-			return []Change{{
-				Path:      cleanPath,
-				Skipped:   true,
-				SkipCause: "optional path not present",
-			}}, nil
+			return []Change{optionalSkippedChange(cleanPath)}, nil
 		}
 		return nil, fmt.Errorf("open parent directory %q: %w", parentDir, openErr)
 	}
 
-	rule := config.DACRule{
-		Path:      baseName,
-		Owner:     item.Owner,
-		DirMode:   item.DirMode,
-		FileMode:  item.FileMode,
-		Recursive: true,
-		Optional:  item.Optional,
-	}
-	applied, applyErr := a.applyRuleInRoot(ctx, parentRoot, parentDir, baseName, stackUser, &rule, dryRun)
+	change, applyErr := a.applyHostRegularFileInParent(parentRoot, cleanPath, baseName, stackUser, item, dryRun)
 	closeErr := rootClose(parentRoot)
 	if closeErr != nil {
 		return nil, errors.Join(applyErr, fmt.Errorf("close parent directory %q: %w", parentDir, closeErr))
 	}
-	return applied, applyErr
+	if applyErr != nil {
+		return nil, applyErr
+	}
+	return []Change{change}, nil
+}
+
+func (a *Applier) applyHostRegularFileInParent(
+	parentRoot *os.Root,
+	cleanPath string,
+	baseName string,
+	stackUser config.UserConfig,
+	item *config.HostFileConfig,
+	dryRun bool,
+) (Change, error) {
+	info, statErr := rootLstat(parentRoot, baseName)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) && item.Optional {
+			return optionalSkippedChange(cleanPath), nil
+		}
+		return Change{}, fmt.Errorf("stat %q: %w", cleanPath, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return Change{}, fmt.Errorf("host_file %q must be a regular file", cleanPath)
+	}
+	policy, polErr := a.buildDACPolicy(stackUser, &config.DACRule{
+		Owner:    item.Owner,
+		FileMode: item.FileMode,
+	}, dryRun)
+	if polErr != nil {
+		return Change{}, polErr
+	}
+	return a.applyFileNode(parentRoot, baseName, cleanPath, info, &policy)
 }

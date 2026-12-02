@@ -437,7 +437,7 @@ func TestDACCommand(t *testing.T) {
 		},
 		{
 			name:    "dac dry-run success",
-			args:    []string{"app-root"},
+			args:    []string{"app-beta"},
 			withCfg: true,
 			dryRun:  true,
 			wantOut: "Dry-run DAC plan",
@@ -661,7 +661,7 @@ func TestConfigShowMarshalError(t *testing.T) {
 	root := t.TempDir()
 	cfgPath := writeFixtureConfig(t, root)
 	var outBuf, errBuf bytes.Buffer
-	err := run(context.Background(), []string{"config", "show", "--config", cfgPath, "app-root"}, &outBuf, &errBuf, fakeCLIRunner{})
+	err := run(context.Background(), []string{"config", "show", "--config", cfgPath, "app-beta"}, &outBuf, &errBuf, fakeCLIRunner{})
 	if err == nil || !strings.Contains(err.Error(), "marshal resolved config") {
 		t.Fatalf("expected marshal error, got %v", err)
 	}
@@ -705,8 +705,6 @@ func writeCustomTestContainer(ctx context.Context, t *testing.T, root, stackName
 		SchemaVersion: archive.ManifestSchemaVersion,
 		Kind:          kind,
 		StackName:     stackName,
-		StackDir:      filepath.Join(root, "home", stackName),
-		ComposeFile:   filepath.Join(root, "home", stackName, "docker-compose.yaml"),
 		FilesArchive:  filesName,
 		User:          config.UserConfig{Name: "app-user", UID: 1011, GID: 1011},
 	}, stageDir, tarPath); err != nil {

@@ -1,9 +1,12 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,8 +30,6 @@ func TestDumpAndRestoreDrivers(t *testing.T) {
 
 	ctx := context.Background()
 	composeFile := "/home/app/docker-compose.yaml"
-	secretDir := t.TempDir()
-	hostUserSecret, hostDBSecret, hostAuthSecret := writeHostSecretFixtures(t, secretDir)
 
 	cases := []struct {
 		name           string
@@ -36,14 +37,16 @@ func TestDumpAndRestoreDrivers(t *testing.T) {
 		driver         string
 		service        string
 		host           string
+		dbUser         string
+		dbName         string
 		wantDumpMatch  string
 		wantImportTerm string
 		useContainer   bool
-		useHostSecrets bool
 	}{
-		{name: "postgres container secrets", id: "pg-main", driver: "postgres", service: "pg", host: "/var/run/postgresql", useContainer: true, wantDumpMatch: "pg_dump", wantImportTerm: "psql"},
-		{name: "mariadb host secrets", id: "host-maria", driver: "mariadb", service: "db", useHostSecrets: true, wantDumpMatch: "MYSQL_PWD=s3cr3t", wantImportTerm: "appuser"},
-		{name: "wp-cli driver", id: "wp", driver: "wp-cli", service: "wp", wantDumpMatch: "export", wantImportTerm: "import"},
+		{name: "postgres container secrets", id: "pg-main", driver: driverPostgres, service: "pg", host: "/var/run/postgresql", useContainer: true, wantDumpMatch: "pg_dump", wantImportTerm: "psql"},
+		{name: "mariadb container secrets", id: "maria-sec", driver: driverMariaDB, service: "db", useContainer: true, wantDumpMatch: "mariadb-dump", wantImportTerm: "/run/secrets/db_auth"},
+		{name: "mariadb direct args", id: "maria-direct", driver: driverMariaDB, service: "db", dbUser: "appuser", dbName: "appdb", wantDumpMatch: "mariadb-dump", wantImportTerm: "appuser"},
+		{name: "wp-cli driver", id: "wp", driver: driverWPCLI, service: "wp", wantDumpMatch: "export", wantImportTerm: "import"},
 	}
 
 	for _, tc := range cases {
@@ -55,22 +58,15 @@ func TestDumpAndRestoreDrivers(t *testing.T) {
 				Driver:  tc.driver,
 				Service: tc.service,
 				Host:    tc.host,
+				DBUser:  tc.dbUser,
+				DBName:  tc.dbName,
 			}
 			if tc.useContainer {
 				secretsRoot := "/run/secrets"
 				dbCfg.Secrets = &config.DBSecretsConfig{
-					Source:       "container",
-					UserFile:     filepath.Join(secretsRoot, "db_user"),
-					DBFile:       filepath.Join(secretsRoot, "db_name"),
-					PasswordFile: filepath.Join(secretsRoot, "db_auth"),
-				}
-			}
-			if tc.useHostSecrets {
-				dbCfg.Secrets = &config.DBSecretsConfig{
-					Source:       "host",
-					UserFile:     hostUserSecret,
-					DBFile:       hostDBSecret,
-					PasswordFile: hostAuthSecret,
+					UserFile:     path.Join(secretsRoot, "db_user"),
+					DBFile:       path.Join(secretsRoot, "db_name"),
+					PasswordFile: path.Join(secretsRoot, "db_auth"),
 				}
 			}
 
@@ -288,76 +284,6 @@ func TestDumpToFileOSFailures(t *testing.T) {
 	}
 }
 
-func TestReadSecretValueAndHostCreds(t *testing.T) {
-	t.Parallel()
-
-	tmp := t.TempDir()
-	crlfSecret := filepath.Join(tmp, "crlf_pass")
-	if err := os.WriteFile(crlfSecret, []byte("my_secret_token\r\n"), 0o600); err != nil {
-		t.Fatalf("write secret file: %v", err)
-	}
-
-	val, err := readSecretValue(crlfSecret)
-	if err != nil || val != "my_secret_token" {
-		t.Fatalf("expected trimmed secret value, got %q, err=%v", val, err)
-	}
-
-	if _, missErr := readSecretValue(filepath.Join(tmp, "missing_secret")); missErr == nil {
-		t.Fatalf("expected error on missing secret file")
-	}
-
-	noSecretsDB := &config.DatabaseConfig{DBUser: "alice", DBName: "alicedb"}
-	creds, err := readHostCreds(noSecretsDB)
-	if err != nil || creds.User != "alice" || creds.Database != "alicedb" {
-		t.Fatalf("expected default creds, got %+v, err=%v", creds, err)
-	}
-
-	containerSecretsDB := &config.DatabaseConfig{
-		DBUser:  "bob",
-		DBName:  "bobdb",
-		Secrets: &config.DBSecretsConfig{Source: "container_type"},
-	}
-	creds, err = readHostCreds(containerSecretsDB)
-	if err != nil || creds.User != "bob" || creds.Database != "bobdb" {
-		t.Fatalf("expected default creds for container source, got %+v, err=%v", creds, err)
-	}
-
-	missingPath := filepath.Join(tmp, "nonexistent")
-	cases := []struct {
-		name       string
-		userFile   string
-		dbFile     string
-		passFile   string
-		wantErrMsg string
-	}{
-		{name: "missing UserFile", userFile: missingPath, wantErrMsg: "UserFile"},
-		{name: "missing DBFile", dbFile: missingPath, wantErrMsg: "DBFile"},
-		{name: "missing PasswordFile", passFile: missingPath, wantErrMsg: "PasswordFile"},
-	}
-	engine := NewEngine(&fakeDBRunner{}, nil)
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			db := &config.DatabaseConfig{
-				Service: "db",
-				Secrets: &config.DBSecretsConfig{
-					Source:       "host",
-					UserFile:     tc.userFile,
-					DBFile:       tc.dbFile,
-					PasswordFile: tc.passFile,
-				},
-			}
-			if _, credErr := readHostCreds(db); credErr == nil {
-				t.Fatalf("expected error on %s", tc.wantErrMsg)
-			}
-			if execErr := engine.execWithSecrets(context.Background(), "/compose.yaml", db, "echo test", "PASS", func(_ resolvedCreds) []string {
-				return []string{"cmd"}
-			}, nil, nil); execErr == nil {
-				t.Fatalf("expected execWithSecrets to fail on %s", tc.wantErrMsg)
-			}
-		})
-	}
-}
-
 func TestExecWithSecretsErrors(t *testing.T) {
 	t.Parallel()
 
@@ -371,7 +297,7 @@ func TestExecWithSecretsErrors(t *testing.T) {
 		hasSecrets bool
 	}{
 		{name: "container source exec failure", wantErrMsg: "docker exec db", hasSecrets: true},
-		{name: "host source exec failure", user: "user", wantErrMsg: "docker exec db", hasSecrets: false},
+		{name: "direct exec failure", user: "user", wantErrMsg: "docker exec db", hasSecrets: false},
 	}
 
 	for _, tc := range cases {
@@ -383,10 +309,10 @@ func TestExecWithSecretsErrors(t *testing.T) {
 			}
 			if tc.hasSecrets {
 				db.Secrets = &config.DBSecretsConfig{
-					Source: "container",
+					PasswordFile: path.Join("/run", "secrets", "db_token"),
 				}
 			}
-			err := engine.execWithSecrets(context.Background(), "/compose.yaml", &db, "echo test", "PASS", func(_ resolvedCreds) []string {
+			err := engine.execWithSecrets(context.Background(), "/compose.yaml", &db, "echo test", func() []string {
 				return []string{"cmd"}
 			}, nil, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErrMsg) {
@@ -519,5 +445,104 @@ func TestLimitedDumpReaderEdges(t *testing.T) {
 	failMid := &limitedDumpReader{r: &failingDumpReader{err: errors.New("mid failure")}, remaining: 4, limit: 4}
 	if _, err := failMid.Read(buf); err == nil || !strings.Contains(err.Error(), "read decompressed database dump") {
 		t.Fatalf("expected mid read error, got %v", err)
+	}
+}
+
+func TestContainerSecretsScriptAndOpenFileRestore(t *testing.T) {
+	t.Parallel()
+
+	pgProbe := buildPostgresContainerScript("--no-owner --no-acl", `sh -c 'printf "%s|%s" "${PGPASSWORD:-}" "$*"' _`)
+	mariaProbe := buildMariaContainerScript("--quick", `sh -c 'printf "%s|%s" "${MYSQL_PWD:-}" "$*"' _`)
+
+	secDir := t.TempDir()
+	uFile := filepath.Join(secDir, "u.sec")
+	dFile := filepath.Join(secDir, "d.sec")
+	pFile := filepath.Join(secDir, "p.sec")
+	for _, item := range []struct {
+		path string
+		body string
+	}{
+		{path: uFile, body: "sec_user\r\n"},
+		{path: dFile, body: "sec_db\r\n"},
+		{path: pFile, body: "sec_pass\r\n"},
+	} {
+		if err := os.WriteFile(item.path, []byte(item.body), 0o600); err != nil {
+			t.Fatalf("write secret %q: %v", item.path, err)
+		}
+	}
+
+	cases := []struct {
+		name    string
+		script  string
+		uFile   string
+		uFall   string
+		dFile   string
+		dFall   string
+		pFile   string
+		host    string
+		wantOut string
+		wantErr bool
+	}{
+		{
+			name:    "postgres secrets with crlf and socket host",
+			script:  pgProbe,
+			uFile:   uFile,
+			dFile:   dFile,
+			pFile:   pFile,
+			host:    "/var/run/postgresql",
+			wantOut: "sec_pass|-d sec_db -U sec_user -h /var/run/postgresql --no-owner --no-acl",
+		},
+		{
+			name:    "mariadb secrets with crlf and host",
+			script:  mariaProbe,
+			uFile:   uFile,
+			dFile:   dFile,
+			pFile:   pFile,
+			host:    "db.internal.example",
+			wantOut: "sec_pass|-u sec_user -h db.internal.example --quick sec_db",
+		},
+		{
+			name:    "postgres empty secrets use fallback values",
+			script:  pgProbe,
+			uFall:   "fb_user",
+			dFall:   "fb_db",
+			wantOut: "|-d fb_db -U fb_user --no-owner --no-acl",
+		},
+		{
+			name:    "missing secret file aborts immediately under set -eu",
+			script:  pgProbe,
+			uFile:   filepath.Join(secDir, "missing.sec"),
+			dFall:   "fb_db",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout bytes.Buffer
+			cmd := exec.CommandContext(context.Background(), "/bin/sh")
+			cmd.Args = append(cmd.Args, "-c", tc.script, "_", tc.uFile, tc.uFall, tc.dFile, tc.dFall, tc.pFile, tc.host)
+			cmd.Stdout = &stdout
+			err := cmd.Run()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("sh execution err = %v, wantErr = %v (out=%q)", err, tc.wantErr, stdout.String())
+			}
+			if !tc.wantErr && stdout.String() != tc.wantOut {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), tc.wantOut)
+			}
+		})
+	}
+
+	engine := NewEngine(&fakeDBRunner{}, nil)
+	dbCfg := &config.DatabaseConfig{ID: "open_db", Driver: "mariadb", Service: "db"}
+	if err := engine.RestoreFromOpenFileWithLimit(context.Background(), "/compose.yaml", dbCfg, nil, "nil.sql.zst", 1024); err == nil || !strings.Contains(err.Error(), "must not be nil") {
+		t.Fatalf("expected nil file error, got %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := engine.RestoreFromOpenFileWithLimit(canceledCtx, "/compose.yaml", dbCfg, nil, "canceled.sql.zst", 1024); err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("expected context canceled error, got %v", err)
 	}
 }

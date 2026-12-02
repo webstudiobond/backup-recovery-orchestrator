@@ -1,6 +1,7 @@
 package validator
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -62,6 +63,15 @@ func validateStackIdentityAndPaths(cfg *config.StackConfig) error {
 	}
 	if err := identifier.Validate(cfg.User.Name, "user name"); err != nil {
 		return fmt.Errorf("validate user name: %w", err)
+	}
+	if cfg.User.Name[0] >= '0' && cfg.User.Name[0] <= '9' {
+		return fmt.Errorf("user name %q must not start with a digit", cfg.User.Name)
+	}
+	if cfg.User.Name == "root" || cfg.User.Name == "stack" {
+		return fmt.Errorf("user name %q is reserved", cfg.User.Name)
+	}
+	if cfg.User.UID == 0 || cfg.User.GID == 0 {
+		return errors.New("user uid and gid must be greater than zero")
 	}
 	if !filepath.IsAbs(cfg.StackDir) {
 		return fmt.Errorf("stack_dir %q must be an absolute path", cfg.StackDir)

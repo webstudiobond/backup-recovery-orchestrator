@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
@@ -45,13 +46,33 @@ func validateDBSecrets(dbID string, secrets *config.DBSecretsConfig) error {
 	if secrets == nil {
 		return nil
 	}
-	switch secrets.Source {
-	case secretsSourceContainer, secretsSourceHost:
-	default:
-		return fmt.Errorf("database %q secrets.source %q must be 'container' or 'host'", dbID, secrets.Source)
-	}
 	if secrets.PasswordFile == "" && secrets.UserFile == "" && secrets.DBFile == "" {
 		return fmt.Errorf("database %q secrets block must define at least one secret file path", dbID)
+	}
+	for _, entry := range []struct {
+		field string
+		value string
+	}{
+		{field: "user_file", value: secrets.UserFile},
+		{field: "db_file", value: secrets.DBFile},
+		{field: "password_file", value: secrets.PasswordFile},
+	} {
+		if entry.value == "" {
+			continue
+		}
+		if err := validateContainerSecretPath(dbID, entry.field, entry.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateContainerSecretPath(dbID, field, raw string) error {
+	if strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "\x00\r\n\t") {
+		return fmt.Errorf("database %q secrets.%s %q contains invalid whitespace or control characters", dbID, field, raw)
+	}
+	if !strings.HasPrefix(raw, "/") || raw == "/" || path.Clean(raw) != raw {
+		return fmt.Errorf("database %q secrets.%s %q must be a clean non-root absolute container path", dbID, field, raw)
 	}
 	return nil
 }

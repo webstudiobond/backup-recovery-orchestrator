@@ -110,7 +110,7 @@ func TestValidateHostFiles(t *testing.T) {
 			name: "valid distinct host files",
 			items: []config.HostFileConfig{
 				{Path: "/opt/app/conf_a.env", Owner: "infra:infra", FileMode: "0600"},
-				{Path: "/opt/app/conf_b.env", DirMode: "0700"},
+				{Path: "/opt/app/conf_b.env", FileMode: "0400"},
 			},
 			wantErr: false,
 		},
@@ -122,6 +122,57 @@ func TestValidateHostFiles(t *testing.T) {
 			err := ValidateHostFiles(tc.items)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ValidateHostFiles() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	pathCases := []struct {
+		path    string
+		wantErr bool
+	}{
+		{path: "/proc/sys/kernel/core_pattern", wantErr: true},
+		{path: "/sys/fs/cgroup", wantErr: true},
+		{path: "/dev/sda", wantErr: true},
+		{path: "/run/lock/bro.lock", wantErr: true},
+		{path: "/var/run/docker.sock", wantErr: true},
+		{path: "/boot/grub/grub.cfg", wantErr: true},
+		{path: "/root/.ssh/authorized_keys", wantErr: true},
+		{path: "/etc/bro/config.json", wantErr: true},
+		{path: "/usr/bin/bro", wantErr: true},
+		{path: "/bin/sh", wantErr: true},
+		{path: "/lib/x86_64-linux-gnu/libc.so.6", wantErr: true},
+		{path: "/etc/systemd/system", wantErr: true},
+		{path: "/etc/cron.d", wantErr: true},
+		{path: "/usr/local/bin", wantErr: true},
+		{path: "/var", wantErr: true},
+		{path: "/etc/shadow-", wantErr: true},
+		{path: "/etc/ld.so.preload", wantErr: true},
+		{path: "/etc/ld.so.conf.d/custom.conf", wantErr: true},
+		{path: "/etc/systemd/system/bro-full.service", wantErr: true},
+		{path: "/etc/systemd/system/bro-full.service.d/override.conf", wantErr: true},
+		{path: "/etc/systemd/system/bro-full.timer.d/override.conf", wantErr: true},
+		{path: "/etc/pam.d/common-auth", wantErr: true},
+		{path: "/etc/ssh/sshd_config", wantErr: true},
+		{path: "/etc/cron.daily/logrotate", wantErr: true},
+		{path: "/var/spool/cron/crontabs/root", wantErr: true},
+		{path: "/usr/local/bin/angie", wantErr: false},
+		{path: "/usr/local/bin/update-cf-ips.sh", wantErr: false},
+		{path: "/etc/cron.d/wordpress-site1", wantErr: false},
+		{path: "/etc/logrotate.d/angie", wantErr: false},
+		{path: "/etc/systemd/system/angie-cert-sync.service", wantErr: false},
+		{path: "/etc/default/angie-cert-sync", wantErr: false},
+		{path: "/etc/sysctl.d/99-net-buffers.conf", wantErr: false},
+		{path: "/devops/app.conf", wantErr: false},
+		{path: "/runner/state.json", wantErr: false},
+		{path: "/var/folders/temp/file.conf", wantErr: false},
+	}
+
+	for _, tc := range pathCases {
+		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateHostFiles([]config.HostFileConfig{{Path: tc.path, FileMode: "0600"}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateHostFiles(%q) error = %v, wantErr = %v", tc.path, err, tc.wantErr)
 			}
 		})
 	}
@@ -225,7 +276,12 @@ func TestParseOctalMode(t *testing.T) {
 		{name: "unparseable string digits", mode: "xyz", wantErr: true},
 		{name: "invalid octal digits", mode: "0789", wantErr: true},
 		{name: "exceeds maximum allowed octal bits", mode: "10000", wantErr: true},
-		{name: "maximum valid octal mode", mode: "7777", wantErr: false},
+		{name: "setuid bit rejected", mode: "4755", wantErr: true},
+		{name: "setgid bit rejected", mode: "2750", wantErr: true},
+		{name: "sticky bit rejected", mode: "1777", wantErr: true},
+		{name: "special bits base rejected", mode: "1000", wantErr: true},
+		{name: "four digit special octal rejected", mode: "7777", wantErr: true},
+		{name: "maximum valid permission bits", mode: "0777", wantErr: false},
 		{name: "standard directory octal mode", mode: "0755", wantErr: false},
 		{name: "standard file octal mode", mode: "0644", wantErr: false},
 	}

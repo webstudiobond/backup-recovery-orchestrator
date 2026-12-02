@@ -46,13 +46,19 @@ var (
 	hostRootClose       = (*os.Root).Close
 )
 
+// HostPathToTarRel normalizes an absolute host filesystem path into its slash-separated archive member path.
+func HostPathToTarRel(rawPath string) string {
+	cleanPath := filepath.Clean(rawPath)
+	return filepath.ToSlash(strings.TrimPrefix(cleanPath, string(filepath.Separator)))
+}
+
 func (e *Engine) archiveHostPaths(
 	ctx context.Context,
 	items []HostFileConfigItem,
 	zstdLevel int,
 	outPath string,
 	maxBytes int64,
-	derefSymlinks bool,
+	selfBackup bool,
 ) (HostArchiveResult, error) {
 	if err := ctx.Err(); err != nil {
 		return HostArchiveResult{}, fmt.Errorf("context canceled before archiving host_files: %w", err)
@@ -70,21 +76,17 @@ func (e *Engine) archiveHostPaths(
 	for i := range items {
 		item := items[i]
 		cleanPath := filepath.Clean(item.Path)
-		tarRel := strings.TrimPrefix(cleanPath, string(filepath.Separator))
+		tarRel := HostPathToTarRel(cleanPath)
 		if err := validateHostRelPath(cleanPath, tarRel); err != nil {
 			return HostArchiveResult{}, err
 		}
 
 		rec := ManifestHostFile{
-			Path:     cleanPath,
-			TarPath:  tarRel,
-			Owner:    item.Owner,
-			DirMode:  item.DirMode,
-			FileMode: item.FileMode,
-			Optional: item.Optional,
+			Path:    cleanPath,
+			TarPath: tarRel,
 		}
 
-		include, warn, err := inspectHostArchiveTarget(cleanPath, item.Optional, derefSymlinks)
+		include, warn, err := inspectHostArchiveTarget(cleanPath, item.Optional, selfBackup)
 		if err != nil {
 			return HostArchiveResult{}, err
 		}
@@ -113,7 +115,7 @@ func (e *Engine) archiveHostPaths(
 	args = append(args, existingRel...)
 
 	res, runErr := e.streamFilteredTarToZstdFile(ctx, args, zstdLevel, outPath, maxBytes, func(sCtx context.Context, r io.Reader, w io.Writer) ([]string, error) {
-		return sanitizeHostTarStream(sCtx, hostSanitizeBaseDir, r, w, derefSymlinks)
+		return sanitizeHostTarStream(sCtx, hostSanitizeBaseDir, r, w, selfBackup)
 	})
 	if runErr != nil {
 		return HostArchiveResult{}, fmt.Errorf("archive host_files: %w", runErr)
@@ -126,12 +128,9 @@ func (e *Engine) archiveHostPaths(
 	}, nil
 }
 
-// HostFileConfigItem describes a host-level path to archive along with ownership, mode, and optionality flags.
+// HostFileConfigItem describes a host-level path to archive along with optionality handling.
 type HostFileConfigItem struct {
 	Path     string
-	Owner    string
-	DirMode  string
-	FileMode string
 	Optional bool
 }
 
@@ -170,14 +169,14 @@ func resolveAccessibleHostRegularTarget(target string) (fs.FileInfo, bool) {
 	return tInfo, true
 }
 
-func inspectHostArchiveTarget(cleanPath string, optional, derefSymlinks bool) (include bool, warning string, err error) {
+func inspectHostArchiveTarget(cleanPath string, optional, selfBackup bool) (include bool, warning string, err error) {
 	linfo, found, err := lstatHostParentEntry(cleanPath, optional)
 	if err != nil || !found {
 		return false, "", err
 	}
 
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		if !derefSymlinks {
+		if !selfBackup {
 			return false, "", fmt.Errorf("host_file %q must not be a symlink", cleanPath)
 		}
 		if _, ok := resolveAccessibleHostRegularTarget(cleanPath); !ok {
@@ -186,11 +185,18 @@ func inspectHostArchiveTarget(cleanPath string, optional, derefSymlinks bool) (i
 		return true, "", nil
 	}
 
-	if !linfo.IsDir() && !linfo.Mode().IsRegular() {
-		if derefSymlinks && optional {
-			return false, fmt.Sprintf("skipped non-regular host path %q (%s)", cleanPath, linfo.Mode().Type()), nil
+	if selfBackup {
+		if !linfo.IsDir() && !linfo.Mode().IsRegular() {
+			if optional {
+				return false, fmt.Sprintf("skipped non-regular host path %q (%s)", cleanPath, linfo.Mode().Type()), nil
+			}
+			return false, "", fmt.Errorf("selfbackup path %q must be a regular file or directory", cleanPath)
 		}
-		return false, "", fmt.Errorf("host_file %q must be a regular file or directory", cleanPath)
+		return true, "", nil
+	}
+
+	if !linfo.Mode().IsRegular() {
+		return false, "", fmt.Errorf("host_file %q must be a regular file", cleanPath)
 	}
 	return true, "", nil
 }
@@ -200,7 +206,7 @@ func sanitizeHostTarStream(
 	hostBaseDir string,
 	r io.Reader,
 	w io.Writer,
-	derefSymlinks bool,
+	selfBackup bool,
 ) ([]string, error) {
 	tr := tar.NewReader(r)
 	tw := tar.NewWriter(w)
@@ -226,7 +232,7 @@ func sanitizeHostTarStream(
 			return nil, pathErr
 		}
 
-		warn, procErr := processSanitizedHostEntry(hostBaseDir, hdr, slashRel, tr, tw, derefSymlinks)
+		warn, procErr := processSanitizedHostEntry(hostBaseDir, hdr, slashRel, tr, tw, selfBackup)
 		if procErr != nil {
 			return nil, procErr
 		}
@@ -247,10 +253,13 @@ func processSanitizedHostEntry(
 	slashRel string,
 	tr io.Reader,
 	tw *tar.Writer,
-	derefSymlinks bool,
+	selfBackup bool,
 ) (string, error) {
 	switch hdr.Typeflag {
 	case tar.TypeDir:
+		if !selfBackup {
+			return "", nil
+		}
 		if err := tw.WriteHeader(sanitizedHeader(hdr, slashRel, tar.TypeDir, 0, "")); err != nil {
 			return "", fmt.Errorf("write sanitized host directory %q: %w", slashRel, err)
 		}
@@ -264,7 +273,7 @@ func processSanitizedHostEntry(
 		}
 		return "", nil
 	case tar.TypeSymlink:
-		if !derefSymlinks {
+		if !selfBackup {
 			return fmt.Sprintf("skipped symlink %q in host_files", slashRel), nil
 		}
 		return derefHostRegularFile(hostBaseDir, hdr, slashRel, slashRel, tw)

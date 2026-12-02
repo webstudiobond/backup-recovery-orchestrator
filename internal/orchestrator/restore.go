@@ -7,9 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
-	"time"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
@@ -37,6 +35,7 @@ type RestoreOptions struct {
 }
 
 type restoreExecutionContext struct {
+	stack             *config.StackConfig
 	manifest          *archive.Manifest
 	global            *config.GlobalConfig
 	reverseProxyStack *config.StackConfig
@@ -45,7 +44,9 @@ type restoreExecutionContext struct {
 	hostFile          *os.File
 	unpackDir         string
 	hostFiles         []string
+	hostDAC           []config.HostFileConfig
 	reverseProxySel   reverseProxySelection
+	ownerRemap        archive.OwnerRemap
 	filesLimit        int64
 	hostLimit         int64
 	filesStats        archive.StackTarStats
@@ -71,16 +72,17 @@ func (r *restoreExecutionContext) closeFiles() error {
 	return errors.Join(errs...)
 }
 
-// Restore verifies a single TAR backup container, checks UID/GID safety, and executes declarative restore_steps.
+type restorePlan struct {
+	steps           []config.RestoreStep
+	hostFiles       []string
+	hostDAC         []config.HostFileConfig
+	reverseProxySel reverseProxySelection
+}
+
+// Restore verifies a single TAR backup container, checks host configuration, and executes declarative restore_steps from conf.d.
 func (o *Orchestrator) Restore(ctx context.Context, bundle *validator.Bundle, opts *RestoreOptions) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("context canceled before restore: %w", err)
-	}
-	if bundle == nil {
-		return errors.New("configuration bundle must not be nil")
-	}
-	if opts == nil || strings.TrimSpace(opts.ArchivePath) == "" {
-		return errors.New("archive path is required for restore")
+	if err := validateRestoreRequest(ctx, bundle, opts); err != nil {
+		return err
 	}
 	out := resolveWriter(opts.Out)
 	rawBundle := bundle.Config()
@@ -96,57 +98,104 @@ func (o *Orchestrator) Restore(ctx context.Context, bundle *validator.Bundle, op
 		return errors.New("self-backup archives are reference-only and cannot be restored via 'bro restore'")
 	}
 
-	reverseProxySel, selErr := resolveReverseProxySelection(&manifest.ReverseProxy, opts.ReverseProxyMode, opts.ReverseProxyDomains, opts.ReverseProxyStreams, opts.ReverseProxyCerts)
-	if selErr != nil {
-		return selErr
+	stack, ok := rawBundle.StackByName(manifest.StackName)
+	if !ok {
+		return fmt.Errorf("stack %q is not configured in conf_dir", manifest.StackName)
 	}
 
-	selectedHostFiles, hostErr := resolveHostFileTargets(manifest.HostFiles, opts.HostFilesMode)
-	if hostErr != nil {
-		return hostErr
+	plan, planErr := buildRestorePlan(&stack, &manifest, reverseProxyStack, opts)
+	if planErr != nil {
+		return planErr
 	}
 
-	steps := filterRestoreSteps(effectiveRestoreSteps(&manifest), opts.OnlySteps, opts.SkipSteps)
-	if len(steps) == 0 {
-		return errors.New("no restore steps selected after filtering")
-	}
-	if prereqErr := validateReverseProxyRestorePrereqs(steps, reverseProxySel, reverseProxyStack); prereqErr != nil {
-		return prereqErr
-	}
-
-	userStatus, userErr := o.SysUser.EnsureUser(ctx, manifest.User, manifest.StackDir, opts.DryRun)
+	userStatus, userErr := o.SysUser.EnsureUser(ctx, stack.User, stack.StackDir, opts.DryRun)
 	if userErr != nil {
 		return fmt.Errorf("system user validation failed: %w", userErr)
 	}
 
+	remap := archive.NewOwnerRemap(manifest.User, stack.User)
 	if opts.DryRun {
-		printRestoreDryRun(out, &manifest, string(userStatus), reverseProxySel, selectedHostFiles, steps)
+		printRestoreDryRun(out, &stack, &manifest, string(userStatus), remap, plan.reverseProxySel, plan.hostFiles, plan.steps)
 		return nil
 	}
+	if remap.Active() {
+		writeLine(out, fmt.Sprintf("[restore] stack=%s remapping archive %s", stack.Name, remap.String()))
+	}
 
-	willExtractFiles := hasRestoreAction(steps, config.RestoreActionExtractFiles)
-	workDir, workErr := o.prepareRestoreWorkDir(ctx, global, opts.ArchivePath, manifest.StackDir, manifest.FilesUncompressedBytes, willExtractFiles)
+	willExtractFiles := hasRestoreAction(plan.steps, config.RestoreActionExtractFiles)
+	workDir, workErr := o.prepareRestoreWorkDir(ctx, global, opts.ArchivePath, stack.StackDir, manifest.FilesUncompressedBytes, willExtractFiles)
 	if workErr != nil {
 		return workErr
 	}
 
-	unpackDir, mkErr := createWorkSubdir(workDir, fmt.Sprintf("%s%s-*", restoreDirPrefix, manifest.StackName))
+	unpackDir, mkErr := createWorkSubdir(workDir, fmt.Sprintf("%s%s-*", restoreDirPrefix, stack.Name))
 	if mkErr != nil {
 		return fmt.Errorf("create restore unpack directory: %w", mkErr)
 	}
 
 	rctx := &restoreExecutionContext{
+		stack:             &stack,
 		manifest:          &manifest,
 		global:            global,
 		reverseProxyStack: reverseProxyStack,
 		out:               out,
 		unpackDir:         unpackDir,
-		reverseProxySel:   reverseProxySel,
-		hostFiles:         selectedHostFiles,
+		reverseProxySel:   plan.reverseProxySel,
+		hostFiles:         plan.hostFiles,
+		hostDAC:           plan.hostDAC,
+		ownerRemap:        remap,
 	}
-	execErr := o.runRestoreSequence(ctx, opts.ArchivePath, rctx, steps)
+	execErr := o.runRestoreSequence(ctx, opts.ArchivePath, rctx, plan.steps)
 	rmErr := os.RemoveAll(unpackDir)
 	return errors.Join(execErr, wrapRemoveErr(rmErr, unpackDir))
+}
+
+func validateRestoreRequest(ctx context.Context, bundle *validator.Bundle, opts *RestoreOptions) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("context canceled before restore: %w", err)
+	}
+	if bundle == nil {
+		return errors.New("configuration bundle must not be nil")
+	}
+	if opts == nil || strings.TrimSpace(opts.ArchivePath) == "" {
+		return errors.New("archive path is required for restore")
+	}
+	return nil
+}
+
+func buildRestorePlan(
+	stack *config.StackConfig,
+	manifest *archive.Manifest,
+	reverseProxyStack *config.StackConfig,
+	opts *RestoreOptions,
+) (restorePlan, error) {
+	reverseProxySel, selErr := resolveReverseProxySelection(&stack.ReverseProxy, &manifest.ReverseProxy, opts.ReverseProxyMode, opts.ReverseProxyDomains, opts.ReverseProxyStreams, opts.ReverseProxyCerts)
+	if selErr != nil {
+		return restorePlan{}, selErr
+	}
+
+	selectedHostFiles, hostDAC, hostErr := resolveHostFileRestorePlan(stack.HostFiles, manifest.HostFiles, opts.HostFilesMode)
+	if hostErr != nil {
+		return restorePlan{}, hostErr
+	}
+
+	steps := filterRestoreSteps(effectiveRestoreSteps(stack), opts.OnlySteps, opts.SkipSteps)
+	if len(steps) == 0 {
+		return restorePlan{}, errors.New("no restore steps selected after filtering")
+	}
+	if prereqErr := validateReverseProxyRestorePrereqs(steps, reverseProxySel, reverseProxyStack); prereqErr != nil {
+		return restorePlan{}, prereqErr
+	}
+	if artifactErr := validateRestorePlanArtifacts(stack, manifest, steps, selectedHostFiles, reverseProxySel); artifactErr != nil {
+		return restorePlan{}, artifactErr
+	}
+
+	return restorePlan{
+		steps:           steps,
+		hostFiles:       selectedHostFiles,
+		hostDAC:         hostDAC,
+		reverseProxySel: reverseProxySel,
+	}, nil
 }
 
 func (o *Orchestrator) verifyRestoreContainer(
@@ -189,12 +238,6 @@ func (o *Orchestrator) prepareRestoreWorkDir(
 		return "", err
 	}
 	return workDir, nil
-}
-
-func hasRestoreAction(steps []config.RestoreStep, action string) bool {
-	return slices.ContainsFunc(steps, func(step config.RestoreStep) bool {
-		return step.Action == action
-	})
 }
 
 func (o *Orchestrator) runRestoreSequence(
@@ -276,12 +319,15 @@ func (o *Orchestrator) openAndValidateFilesArchive(
 	limits archive.ContainerLimits,
 	steps []config.RestoreStep,
 ) error {
+	if err := rctx.manifest.ValidateArtifactPath(rctx.manifest.FilesArchive); err != nil {
+		return fmt.Errorf("files_archive: %w", err)
+	}
 	f, err := unpackRoot.Open(filepath.FromSlash(rctx.manifest.FilesArchive))
 	if err != nil {
 		return fmt.Errorf("open staged files archive %q: %w", rctx.manifest.FilesArchive, err)
 	}
 	rctx.filesFile = f
-	rctx.filesLimit = effectiveInnerExtractLimit(rctx.manifest.FilesUncompressedBytes, limits.MaxUncompressedBytes)
+	rctx.filesLimit = archive.EffectiveInnerLimit(rctx.manifest.FilesUncompressedBytes, limits.MaxUncompressedBytes)
 	stats, valErr := o.Archive.ValidateStackArchiveFile(ctx, f, rctx.manifest.FilesArchive, rctx.filesLimit)
 	if valErr != nil {
 		return fmt.Errorf("pre-validate stack files: %w", valErr)
@@ -290,8 +336,8 @@ func (o *Orchestrator) openAndValidateFilesArchive(
 	if !hasRestoreAction(steps, config.RestoreActionExtractFiles) {
 		return nil
 	}
-	rctx.reserveBytes = postUnpackReserveBytes(rctx.global, rctx.manifest.StackDir)
-	if capErr := checkExtractCapacityFn(ctx, rctx.manifest.StackDir, stats, archive.CapacityOptions{
+	rctx.reserveBytes = postUnpackReserveBytes(rctx.global, rctx.stack.StackDir)
+	if capErr := checkExtractCapacityFn(ctx, rctx.stack.StackDir, stats, archive.CapacityOptions{
 		AllowReclaim: true,
 		ReserveBytes: rctx.reserveBytes,
 	}); capErr != nil {
@@ -306,209 +352,17 @@ func (o *Orchestrator) openAndValidateHostArchive(
 	rctx *restoreExecutionContext,
 	limits archive.ContainerLimits,
 ) error {
+	if err := rctx.manifest.ValidateArtifactPath(rctx.manifest.HostFilesArchive); err != nil {
+		return fmt.Errorf("host_files_archive: %w", err)
+	}
 	hf, err := unpackRoot.Open(filepath.FromSlash(rctx.manifest.HostFilesArchive))
 	if err != nil {
 		return fmt.Errorf("open staged host_files archive %q: %w", rctx.manifest.HostFilesArchive, err)
 	}
 	rctx.hostFile = hf
-	rctx.hostLimit = effectiveInnerExtractLimit(rctx.manifest.HostFilesUncompressedBytes, limits.MaxUncompressedBytes)
+	rctx.hostLimit = archive.EffectiveInnerLimit(rctx.manifest.HostFilesUncompressedBytes, limits.MaxUncompressedBytes)
 	if valErr := o.Archive.ValidateHostArchiveFile(ctx, hf, rctx.manifest.HostFilesArchive, rctx.hostLimit); valErr != nil {
 		return fmt.Errorf("pre-validate host_files: %w", valErr)
 	}
 	return nil
-}
-
-func (o *Orchestrator) executeRestoreStep(ctx context.Context, rctx *restoreExecutionContext, step *config.RestoreStep) error {
-	if handled, err := o.executeDataOrInfraStep(ctx, rctx, step); handled {
-		return err
-	}
-	if handled, err := o.executeComposeLifecycleStep(ctx, rctx.manifest.ComposeFile, step); handled {
-		return err
-	}
-	return fmt.Errorf("unsupported restore step action %q", step.Action)
-}
-
-func (o *Orchestrator) executeDataOrInfraStep(ctx context.Context, rctx *restoreExecutionContext, step *config.RestoreStep) (bool, error) {
-	switch step.Action {
-	case config.RestoreActionExtractFiles:
-		if rctx.manifest.FilesArchive == "" {
-			return true, errors.New("manifest missing files_archive")
-		}
-		if rctx.filesFile != nil {
-			if err := o.Archive.ExtractValidatedStackArchiveFile(
-				ctx,
-				rctx.filesFile,
-				rctx.manifest.FilesArchive,
-				rctx.manifest.StackDir,
-				rctx.filesLimit,
-				rctx.filesStats,
-				archive.CapacityOptions{
-					AllowReclaim: true,
-					ReserveBytes: rctx.reserveBytes,
-				},
-			); err != nil {
-				return true, fmt.Errorf("extract stack files: %w", err)
-			}
-			return true, nil
-		}
-		filesTar := filepath.Join(rctx.unpackDir, rctx.manifest.FilesArchive)
-		limit := effectiveInnerExtractLimit(rctx.manifest.FilesUncompressedBytes, globalMaxUncompressedBytes(rctx.global))
-		if err := o.Archive.ExtractStackFilesCleanSlateWithLimits(ctx, filesTar, rctx.manifest.StackDir, limit); err != nil {
-			return true, fmt.Errorf("extract stack files: %w", err)
-		}
-		return true, nil
-	case config.RestoreActionApplyDAC:
-		if len(rctx.manifest.DAC) == 0 {
-			return true, nil
-		}
-		if _, err := o.DAC.ApplyStack(ctx, rctx.manifest.StackDir, rctx.manifest.User, rctx.manifest.DAC, false); err != nil {
-			return true, fmt.Errorf("apply stack DAC: %w", err)
-		}
-		return true, nil
-	case config.RestoreActionExtractHostFiles:
-		return true, o.restoreHostFiles(ctx, rctx)
-	case config.RestoreActionMoveContents:
-		return true, moveStackContents(ctx, rctx.manifest.StackDir, step.From, step.To)
-	case config.RestoreActionDeployReverseProxy:
-		return true, deployReverseProxyWithRollback(ctx, o.Docker, o.DAC, rctx.reverseProxyStack, resolveRestoreWorkDir(rctx.global), rctx.unpackDir, rctx.reverseProxySel)
-	case config.RestoreActionDBImport:
-		return true, o.restoreDatabaseStep(ctx, rctx, step.DatabaseID)
-	default:
-		return false, nil
-	}
-}
-
-func (o *Orchestrator) executeComposeLifecycleStep(ctx context.Context, composeFile string, step *config.RestoreStep) (bool, error) {
-	switch step.Action {
-	case config.RestoreActionComposeDown:
-		if _, err := os.Stat(composeFile); errors.Is(err, os.ErrNotExist) {
-			return true, nil
-		}
-		if err := o.Docker.Down(ctx, composeFile); err != nil {
-			return true, fmt.Errorf("compose down: %w", err)
-		}
-		return true, nil
-	case config.RestoreActionComposeUp:
-		if err := o.Docker.Up(ctx, composeFile, step.Services...); err != nil {
-			return true, fmt.Errorf("compose up: %w", err)
-		}
-		return true, nil
-	case config.RestoreActionWaitHealthy:
-		timeout := time.Duration(step.TimeoutSec) * time.Second
-		if err := o.Docker.WaitHealthy(ctx, composeFile, step.Services, timeout); err != nil {
-			return true, fmt.Errorf("wait healthy: %w", err)
-		}
-		return true, nil
-	case config.RestoreActionComposeRestart:
-		if err := o.Docker.Restart(ctx, composeFile, step.Services...); err != nil {
-			return true, fmt.Errorf("compose restart: %w", err)
-		}
-		return true, nil
-	case config.RestoreActionComposeExec, config.RestoreActionComposeRun:
-		return true, o.executeComposeRestoreCommand(ctx, composeFile, step)
-	default:
-		return false, nil
-	}
-}
-
-func (o *Orchestrator) executeComposeRestoreCommand(ctx context.Context, composeFile string, step *config.RestoreStep) error {
-	cmdArgs := step.Command
-	if len(cmdArgs) == 0 {
-		cmdArgs = step.Args
-	}
-	if step.Action == config.RestoreActionComposeExec {
-		if err := o.Docker.Exec(ctx, composeFile, step.Service, nil, cmdArgs, nil, nil); err != nil {
-			return fmt.Errorf("compose exec %s: %w", step.Service, err)
-		}
-		return nil
-	}
-	if err := o.Docker.Run(ctx, composeFile, step.Service, nil, cmdArgs, nil, nil); err != nil {
-		return fmt.Errorf("compose run %s: %w", step.Service, err)
-	}
-	return nil
-}
-
-func effectiveRestoreSteps(manifest *archive.Manifest) []config.RestoreStep {
-	if len(manifest.RestoreSteps) > 0 {
-		return manifest.RestoreSteps
-	}
-	return []config.RestoreStep{
-		{Action: config.RestoreActionComposeDown},
-		{Action: config.RestoreActionExtractFiles},
-		{Action: config.RestoreActionApplyDAC},
-		{Action: config.RestoreActionExtractHostFiles},
-		{Action: config.RestoreActionDeployReverseProxy},
-		{Action: config.RestoreActionComposeUp},
-		{Action: config.RestoreActionWaitHealthy},
-	}
-}
-
-func filterRestoreSteps(steps []config.RestoreStep, only, skip []string) []config.RestoreStep {
-	filtered := make([]config.RestoreStep, 0, len(steps))
-	for i := range steps {
-		action := steps[i].Action
-		if len(only) > 0 && !slices.Contains(only, action) {
-			continue
-		}
-		if len(skip) > 0 && slices.Contains(skip, action) {
-			continue
-		}
-		filtered = append(filtered, steps[i])
-	}
-	return filtered
-}
-
-func printRestoreDryRun(
-	out io.Writer,
-	manifest *archive.Manifest,
-	userStatus string,
-	reverseProxySel reverseProxySelection,
-	hostFiles []string,
-	steps []config.RestoreStep,
-) {
-	writeLine(out, fmt.Sprintf("Dry-run restore plan for stack %q (created_at=%s):", manifest.StackName, manifest.CreatedAt))
-	writeLine(out, fmt.Sprintf("  user: %s (uid=%d, gid=%d, status=%s)", manifest.User.Name, manifest.User.UID, manifest.User.GID, userStatus))
-	writeLine(out, "  stack_dir: "+manifest.StackDir)
-	writeLine(out, fmt.Sprintf("  reverse_proxy_domains: %v | reverse_proxy_streams: %v | reverse_proxy_certs: %v", reverseProxySel.Domains, reverseProxySel.Streams, reverseProxySel.Certs))
-	writeLine(out, fmt.Sprintf("  host_files: %v", hostFiles))
-	writeLine(out, fmt.Sprintf("  dac_rules: %d", len(manifest.DAC)))
-	writeLine(out, "  steps:")
-	for idx := range steps {
-		step := &steps[idx]
-		writeLine(out, fmt.Sprintf("    %d. %s (service=%s services=%v db=%s)", idx+1, step.Action, step.Service, step.Services, step.DatabaseID))
-	}
-}
-
-func validateReverseProxyRestorePrereqs(
-	steps []config.RestoreStep,
-	reverseProxySel reverseProxySelection,
-	reverseProxyStack *config.StackConfig,
-) error {
-	if reverseProxySel.isEmpty() {
-		return nil
-	}
-	for i := range steps {
-		if steps[i].Action != config.RestoreActionDeployReverseProxy {
-			continue
-		}
-		if reverseProxyStack == nil || reverseProxyStack.ReverseProxyProvider == nil {
-			return errors.New("global reverse_proxy_stack provider is required to deploy reverse-proxy assets")
-		}
-		return nil
-	}
-	return nil
-}
-
-func globalMaxUncompressedBytes(global *config.GlobalConfig) int64 {
-	if global == nil {
-		return archive.ContainerLimitsFromConfig(0, 0).MaxUncompressedBytes
-	}
-	return archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB()).MaxUncompressedBytes
-}
-
-func effectiveInnerExtractLimit(declaredBytes, fallbackMax int64) int64 {
-	if declaredBytes > 0 && declaredBytes < fallbackMax {
-		return declaredBytes
-	}
-	return fallbackMax
 }

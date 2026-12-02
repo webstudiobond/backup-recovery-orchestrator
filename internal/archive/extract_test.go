@@ -39,7 +39,7 @@ func TestExtractStackFilesCleanSlateAndHostFiles(t *testing.T) {
 
 	runner := &fakeArchiveRunner{}
 	engine := NewEngine(runner)
-	if err := engine.ExtractStackFilesCleanSlate(ctx, filesPath, stackDir); err != nil {
+	if err := engine.ExtractStackFilesCleanSlate(ctx, filesPath, stackDir, 0, OwnerRemap{}); err != nil {
 		t.Fatalf("ExtractStackFilesCleanSlate error: %v", err)
 	}
 	if _, statErr := os.Stat(staleFile); !os.IsNotExist(statErr) {
@@ -51,7 +51,7 @@ func TestExtractStackFilesCleanSlateAndHostFiles(t *testing.T) {
 	}
 	assertTwoZstdExtractCalls(t, runner.calls)
 
-	if err := engine.ExtractHostFiles(ctx, filepath.Join(tmp, "site1_host_files.tar.zst"), []string{"../etc/passwd"}); err == nil {
+	if err := engine.ExtractHostFiles(ctx, filepath.Join(tmp, "site1_host_files.tar.zst"), []string{"../etc/passwd"}, 0, OwnerRemap{}); err == nil {
 		t.Fatalf("expected path traversal rejection in ExtractHostFiles")
 	}
 }
@@ -511,7 +511,7 @@ func TestExtractStackFilesCleanSlateErrors(t *testing.T) {
 			runner := &fakeArchiveRunner{zstdErr: tt.zstdErr}
 			engine := NewEngine(runner)
 
-			err := engine.ExtractStackFilesCleanSlate(tt.ctx, validArchive, tt.stackDir)
+			err := engine.ExtractStackFilesCleanSlate(tt.ctx, validArchive, tt.stackDir, 0, OwnerRemap{})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("ExtractStackFilesCleanSlate error = %v, wantErr = %v", err, tt.wantErr)
 			}
@@ -601,7 +601,7 @@ func TestExtractHostFiles(t *testing.T) {
 			runner := &fakeArchiveRunner{zstdErr: tt.zstdErr}
 			engine := NewEngine(runner)
 
-			err := engine.ExtractHostFiles(tt.ctx, hostArchive, tt.paths)
+			err := engine.ExtractHostFiles(tt.ctx, hostArchive, tt.paths, 0, OwnerRemap{})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("ExtractHostFiles error = %v, wantErr = %v", err, tt.wantErr)
 			}

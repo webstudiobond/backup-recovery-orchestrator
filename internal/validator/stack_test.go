@@ -33,6 +33,31 @@ func TestValidateStackConfig(t *testing.T) {
 			wantErr: "validate user name",
 		},
 		{
+			name:    "numeric user name rejected",
+			modify:  func(c *config.StackConfig) { c.User.Name = "0" },
+			wantErr: "must not start with a digit",
+		},
+		{
+			name:    "reserved root user name rejected",
+			modify:  func(c *config.StackConfig) { c.User.Name = "root" },
+			wantErr: "is reserved",
+		},
+		{
+			name:    "reserved stack user name rejected",
+			modify:  func(c *config.StackConfig) { c.User.Name = "stack" },
+			wantErr: "is reserved",
+		},
+		{
+			name:    "zero user uid rejected",
+			modify:  func(c *config.StackConfig) { c.User.UID = 0 },
+			wantErr: "uid and gid must be greater than zero",
+		},
+		{
+			name:    "zero user gid rejected",
+			modify:  func(c *config.StackConfig) { c.User.GID = 0 },
+			wantErr: "uid and gid must be greater than zero",
+		},
+		{
 			name:    "relative stack_dir path",
 			modify:  func(c *config.StackConfig) { c.StackDir = "opt/service" },
 			wantErr: "stack_dir",

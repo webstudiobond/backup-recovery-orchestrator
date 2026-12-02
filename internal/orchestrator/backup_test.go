@@ -469,7 +469,7 @@ func TestStageStackBackupStepsAndErrors(t *testing.T) {
 		fallback: baseHostWarnRunner,
 		hostDir:  hostSymlinkDir,
 	})
-	stack.HostFiles = []config.HostFileConfig{{Path: hostSymlinkDir, Owner: "app:app", DirMode: "0750", FileMode: "0600"}}
+	stack.HostFiles = []config.HostFileConfig{{Path: filepath.Join(hostSymlinkDir, "real.conf"), Owner: "app:app", FileMode: "0600"}}
 	if _, warnErr := hostWarnOrch.stageStackBackup(ctx, &hostWarnBuf, maxUncompressed, reverseProxyStack, stack, stagingDir, now, stamp); warnErr != nil {
 		t.Fatalf("stageStackBackup with host symlink warning failed: %v", warnErr)
 	}

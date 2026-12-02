@@ -149,11 +149,10 @@ type DACRule struct {
 	Optional  bool   `json:"optional"`
 }
 
-// HostFileConfig identifies a host-level file or directory outside stack_dir backed up alongside the stack.
+// HostFileConfig identifies a regular host-level file outside stack_dir backed up alongside the stack.
 type HostFileConfig struct {
 	Path     string `json:"path"`
 	Owner    string `json:"owner"`
-	DirMode  string `json:"dir_mode"`
 	FileMode string `json:"file_mode"`
 	Optional bool   `json:"optional"`
 }
@@ -175,9 +174,8 @@ type HooksConfig struct {
 	PostSnapshot []HookStep `json:"post_snapshot"`
 }
 
-// DBSecretsConfig locates credential files without embedding plaintext passwords in backup configuration.
+// DBSecretsConfig locates container-mounted credential files so database passwords stay out of backup configs.
 type DBSecretsConfig struct {
-	Source       string `json:"source"`
 	UserFile     string `json:"user_file"`
 	DBFile       string `json:"db_file"`
 	PasswordFile string `json:"password_file"`

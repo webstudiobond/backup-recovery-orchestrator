@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 )
 
@@ -34,13 +33,14 @@ func (e *Engine) ValidateHostArchiveFile(
 	return nil
 }
 
-// ExtractValidatedHostArchiveFile extracts allowlisted paths from a pre-validated open host_files archive under host root confinement.
+// ExtractValidatedHostArchiveFile extracts allowlisted regular files from a pre-validated host_files archive while remapping stack IDs.
 func (e *Engine) ExtractValidatedHostArchiveFile(
 	ctx context.Context,
 	hostFile *os.File,
 	archiveLabel string,
 	allowedRelPaths []string,
 	maxBytes int64,
+	remap OwnerRemap,
 ) error {
 	if len(allowedRelPaths) == 0 {
 		return nil
@@ -53,14 +53,19 @@ func (e *Engine) ExtractValidatedHostArchiveFile(
 		return seekErr
 	}
 
-	extractErr := e.streamDecompressTarReader(ctx, archiveLabel, hostFile, maxBytes, func(tr *tar.Reader) error {
-		return extractHostTarStream(ctx, tr, hostExtractBaseDir, allowedSet)
+	return e.streamDecompressTarReader(ctx, archiveLabel, hostFile, maxBytes, func(tr *tar.Reader) error {
+		return extractHostTarStream(ctx, tr, hostExtractBaseDir, allowedSet, remap)
 	})
-	return extractErr
 }
 
-// ExtractHostFilesWithLimits validates and extracts allowlisted paths from hostFilesTarZstPath under host root confinement.
-func (e *Engine) ExtractHostFilesWithLimits(ctx context.Context, hostFilesTarZstPath string, allowedRelPaths []string, maxBytes int64) error {
+// ExtractHostFiles validates and extracts allowlisted regular host_files while remapping numeric stack ownership.
+func (e *Engine) ExtractHostFiles(
+	ctx context.Context,
+	hostFilesTarZstPath string,
+	allowedRelPaths []string,
+	maxBytes int64,
+	remap OwnerRemap,
+) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("context canceled before extracting host_files: %w", err)
 	}
@@ -79,7 +84,7 @@ func (e *Engine) ExtractHostFilesWithLimits(ctx context.Context, hostFilesTarZst
 	if valErr := e.ValidateHostArchiveFile(ctx, inFile, hostFilesTarZstPath, maxBytes); valErr != nil {
 		return errors.Join(valErr, archiveCloseFile(inFile))
 	}
-	extractErr := e.ExtractValidatedHostArchiveFile(ctx, inFile, hostFilesTarZstPath, allowedRelPaths, maxBytes)
+	extractErr := e.ExtractValidatedHostArchiveFile(ctx, inFile, hostFilesTarZstPath, allowedRelPaths, maxBytes, remap)
 	return errors.Join(extractErr, archiveCloseFile(inFile))
 }
 
@@ -109,46 +114,30 @@ func openHostParentRoot(hostBaseDir, relOS string) (*os.Root, string, error) {
 	return parentRoot, baseName, nil
 }
 
-func extractHostTarStream(ctx context.Context, tr *tar.Reader, hostBaseDir string, allowedSet map[string]struct{}) error {
-	for {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("context canceled during host_files extraction: %w", ctxErr)
-		}
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read host_files archive entry: %w", err)
-		}
-		if hdr.Typeflag == tar.TypeDir && path.Clean(hdr.Name) == "." {
-			continue
-		}
-		slashRel, pathErr := sanitizeTarMemberPath(hdr.Name)
-		if pathErr != nil {
-			return pathErr
-		}
-		if err := extractHostEntry(hostBaseDir, hdr, slashRel, tr, allowedSet); err != nil {
-			return err
-		}
-	}
+func extractHostTarStream(ctx context.Context, tr *tar.Reader, hostBaseDir string, allowedSet map[string]struct{}, remap OwnerRemap) error {
+	return iterateTarEntries(ctx, tr, "host_files extraction", "host_files", func(hdr *tar.Header, slashRel string) error {
+		return extractHostEntry(hostBaseDir, hdr, slashRel, tr, allowedSet, remap)
+	})
 }
 
-func extractHostEntry(hostBaseDir string, hdr *tar.Header, slashRel string, tr io.Reader, allowedSet map[string]struct{}) error {
+func extractHostEntry(
+	hostBaseDir string,
+	hdr *tar.Header,
+	slashRel string,
+	tr io.Reader,
+	allowedSet map[string]struct{},
+	remap OwnerRemap,
+) error {
 	mode := os.FileMode(hdr.Mode & 0o777)
 	relOS := filepath.FromSlash(slashRel)
+	uid, gid := remap.Apply(hdr.Uid, hdr.Gid)
 
 	switch hdr.Typeflag {
 	case tar.TypeDir:
-		if _, ok := allowedSet[slashRel]; !ok {
-			return nil
+		if _, ok := allowedSet[slashRel]; ok {
+			return fmt.Errorf("expected regular file for host_file %q, got directory entry in archive", slashRel)
 		}
-		parentRoot, baseName, openErr := openHostParentRoot(hostBaseDir, relOS)
-		if openErr != nil {
-			return fmt.Errorf("create host directory %q: %w", relOS, openErr)
-		}
-		dirErr := extractHostDirInParent(parentRoot, relOS, baseName, mode, hdr.Uid, hdr.Gid)
-		return errors.Join(dirErr, parentRoot.Close())
+		return nil
 	case tar.TypeReg:
 		if _, ok := allowedSet[slashRel]; !ok {
 			return nil
@@ -157,19 +146,9 @@ func extractHostEntry(hostBaseDir string, hdr *tar.Header, slashRel string, tr i
 		if openErr != nil {
 			return openErr
 		}
-		writeErr := writeRegularRootEntryNoFollow(parentRoot, baseName, tr, mode, hdr.Uid, hdr.Gid)
+		writeErr := writeRegularRootEntryNoFollow(parentRoot, baseName, tr, mode, uid, gid)
 		return errors.Join(writeErr, parentRoot.Close())
 	default:
 		return fmt.Errorf("unsupported host tar entry type %q for %q", hdr.Typeflag, hdr.Name)
 	}
-}
-
-func extractHostDirInParent(parentRoot *os.Root, relOS, baseName string, mode os.FileMode, uid, gid int) error {
-	if err := ensureRootDirNoSymlink(parentRoot, baseName); err != nil {
-		return fmt.Errorf("create host directory %q: %w", relOS, err)
-	}
-	if err := errors.Join(parentRoot.Chmod(baseName, mode), applyNumericOwner(parentRoot, baseName, uid, gid)); err != nil {
-		return fmt.Errorf("apply host directory metadata %q: %w", relOS, err)
-	}
-	return nil
 }

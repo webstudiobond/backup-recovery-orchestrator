@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -127,6 +128,46 @@ func TestSHA256File(t *testing.T) {
 			}
 			if !tt.wantErr && got != tt.wantHash {
 				t.Fatalf("sha256File(%q) = %q, want %q", tt.path, got, tt.wantHash)
+			}
+		})
+	}
+}
+
+func TestManifestValidateArtifactPath(t *testing.T) {
+	t.Parallel()
+
+	manifest := &Manifest{
+		Artifacts: map[string]string{
+			"app_files.tar.zst": "deadbeef",
+		},
+	}
+
+	cases := []struct {
+		m       *Manifest
+		name    string
+		artPath string
+		wantErr string
+	}{
+		{m: manifest, name: "valid artifact", artPath: "app_files.tar.zst"},
+		{m: manifest, name: "empty path", artPath: "", wantErr: "unsafe artifact path"},
+		{m: manifest, name: "uncleaned relative path", artPath: "./app_files.tar.zst", wantErr: "unsafe artifact path"},
+		{m: manifest, name: "manifest filename rejected", artPath: ManifestFilename, wantErr: "cannot reference manifest file"},
+		{m: manifest, name: "missing digest rejected", artPath: "other.tar.zst", wantErr: "missing from verified manifest digests"},
+		{m: nil, name: "nil manifest rejected", artPath: "missing_manifest.tar.zst", wantErr: "manifest must not be nil"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := tc.m.ValidateArtifactPath(tc.artPath)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}

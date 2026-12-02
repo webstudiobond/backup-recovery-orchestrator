@@ -86,7 +86,6 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
       "driver": "postgres",
       "service": "postgres",
       "secrets": {
-        "source": "container",
         "user_file": "/run/secrets/db_user",
         "db_file": "/run/secrets/db_name",
         "password_file": "/run/secrets/db_password"

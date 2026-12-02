@@ -210,10 +210,44 @@ func TestApplyHostFilesBranches(t *testing.T) {
 	}
 
 	invalidRootItem := []config.HostFileConfig{
-		{Path: "/", Owner: "1:1", DirMode: "0755"},
+		{Path: "/", Owner: "1:1", FileMode: "0600"},
 	}
 	if _, rootErr := applier.ApplyHostFiles(context.Background(), userCfg, invalidRootItem, false); rootErr == nil {
 		t.Fatalf("expected error on root path host_file")
+	}
+}
+
+func TestApplyHostRegularFileInParentBranches(t *testing.T) {
+	t.Parallel()
+
+	applier := NewApplier()
+	userCfg := config.UserConfig{Name: "host_app", UID: 1000, GID: 1000}
+	hostDir := t.TempDir()
+
+	missingReq := []config.HostFileConfig{{Path: filepath.Join(hostDir, "missing_req.conf"), FileMode: "0600"}}
+	if _, err := applier.ApplyHostFiles(context.Background(), userCfg, missingReq, false); err == nil {
+		t.Fatal("expected error for missing required host_file in existing parent")
+	}
+
+	missingOpt := []config.HostFileConfig{{Path: filepath.Join(hostDir, "missing_opt.conf"), FileMode: "0600", Optional: true}}
+	if optInDir, err := applier.ApplyHostFiles(context.Background(), userCfg, missingOpt, false); err != nil || len(optInDir) != 1 || !optInDir[0].Skipped {
+		t.Fatalf("expected optional skip in existing parent, got %v err=%v", optInDir, err)
+	}
+
+	subDir := filepath.Join(hostDir, "not_a_file")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir not_a_file: %v", err)
+	}
+	if _, err := applier.ApplyHostFiles(context.Background(), userCfg, []config.HostFileConfig{{Path: subDir, FileMode: "0600"}}, false); err == nil {
+		t.Fatal("expected error when host_file target is a directory")
+	}
+
+	regFile := filepath.Join(hostDir, "bad_mode.conf")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write bad_mode.conf: %v", err)
+	}
+	if _, err := applier.ApplyHostFiles(context.Background(), userCfg, []config.HostFileConfig{{Path: regFile, FileMode: "0988"}}, false); err == nil {
+		t.Fatal("expected error for invalid file_mode in host_file")
 	}
 }
 

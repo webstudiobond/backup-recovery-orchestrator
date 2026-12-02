@@ -175,7 +175,7 @@ func TestApplyDACErrors(t *testing.T) {
 			name: "host_files DAC non-existent path rejected",
 			setup: func(_ *testing.T, b *config.Bundle) {
 				b.Stacks[0].HostFiles = []config.HostFileConfig{
-					{Path: filepath.Join(b.ConfigDir, "missing_host_file"), Owner: "1002:1002", FileMode: "0600", Optional: false},
+					{Path: filepath.Join(filepath.Dir(b.ConfigDir), "missing_host_file"), Owner: "1002:1002", FileMode: "0600", Optional: false},
 				}
 			},
 			stack:   stackName,

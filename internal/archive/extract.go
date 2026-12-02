@@ -124,14 +124,35 @@ func writeRootFile(root *os.Root, relPath string, src io.Reader, mode os.FileMod
 	return written, errors.Join(copyErr, chmodErr, closeErr)
 }
 
-// ExtractStackFilesCleanSlate wipes stackDir contents and extracts filesTarZstPath with numeric ownership preserved.
-func (e *Engine) ExtractStackFilesCleanSlate(ctx context.Context, filesTarZstPath, stackDir string) error {
-	return e.ExtractStackFilesCleanSlateWithLimits(ctx, filesTarZstPath, stackDir, 0)
-}
-
-// ExtractHostFiles extracts explicitly allowlisted host paths from hostFilesTarZstPath relative to root.
-func (e *Engine) ExtractHostFiles(ctx context.Context, hostFilesTarZstPath string, allowedRelPaths []string) error {
-	return e.ExtractHostFilesWithLimits(ctx, hostFilesTarZstPath, allowedRelPaths, 0)
+func iterateTarEntries(
+	ctx context.Context,
+	tr *tar.Reader,
+	cancelAction string,
+	readErrLabel string,
+	visit func(hdr *tar.Header, slashRel string) error,
+) error {
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("context canceled during %s: %w", cancelAction, ctxErr)
+		}
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read %s archive entry: %w", readErrLabel, err)
+		}
+		if hdr.Typeflag == tar.TypeDir && path.Clean(hdr.Name) == "." {
+			continue
+		}
+		slashRel, pathErr := sanitizeTarMemberPath(hdr.Name)
+		if pathErr != nil {
+			return pathErr
+		}
+		if err := visit(hdr, slashRel); err != nil {
+			return err
+		}
+	}
 }
 
 func clearDirectoryContents(dir string) error {

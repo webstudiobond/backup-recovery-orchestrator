@@ -187,8 +187,6 @@ func (o *Orchestrator) stageStackBackup(
 		SchemaVersion:              archive.ManifestSchemaVersion,
 		CreatedAt:                  backupNow.Format(time.RFC3339),
 		StackName:                  stack.Name,
-		StackDir:                   stack.StackDir,
-		ComposeFile:                stack.ComposeFile,
 		FilesArchive:               filesRel,
 		HostFilesArchive:           hostRel,
 		FilesUncompressedBytes:     filesUncompressed,
@@ -197,8 +195,6 @@ func (o *Orchestrator) stageStackBackup(
 		Databases:                  manifestDBs,
 		ReverseProxy:               stack.ReverseProxy,
 		HostFiles:                  hostRes.Records,
-		DAC:                        stack.DAC,
-		RestoreSteps:               stack.RestoreSteps,
 	}, nil
 }
 
@@ -234,11 +230,6 @@ func (o *Orchestrator) dumpAllDatabases(
 		manifestDBs = append(manifestDBs, archive.ManifestDB{
 			ID:                db.ID,
 			Driver:            db.Driver,
-			Service:           db.Service,
-			Host:              db.Host,
-			DBUser:            db.DBUser,
-			DBName:            db.DBName,
-			Secrets:           db.Secrets,
 			ArtifactPath:      relArtifact,
 			UncompressedBytes: uncompressedBytes,
 		})

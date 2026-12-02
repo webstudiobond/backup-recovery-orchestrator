@@ -186,14 +186,14 @@ func requireManifestArtifact(manifest *Manifest, relName, field string) error {
 	if relName == "" {
 		return nil
 	}
-	cleanName, err := sanitizeTarMemberPath(relName)
-	if err != nil {
-		return fmt.Errorf("unsafe manifest %s %q: %w", field, relName, err)
+	err := manifest.ValidateArtifactPath(relName)
+	if err == nil {
+		return nil
 	}
-	if _, ok := manifest.Artifacts[cleanName]; !ok {
+	if errors.Is(err, errArtifactDigestMissing) {
 		return fmt.Errorf("manifest %s %q is missing from verified container artifacts", field, relName)
 	}
-	return nil
+	return fmt.Errorf("unsafe manifest %s %q: %w", field, relName, err)
 }
 
 func (e *Engine) verifyMatchingInnerMember(
@@ -207,7 +207,7 @@ func (e *Engine) verifyMatchingInnerMember(
 ) error {
 	switch cleanMember {
 	case manifest.FilesArchive:
-		innerLimit := effectiveInnerVerifyLimit(manifest.FilesUncompressedBytes, limits.MaxUncompressedBytes)
+		innerLimit := EffectiveInnerLimit(manifest.FilesUncompressedBytes, limits.MaxUncompressedBytes)
 		if err := e.streamDecompressTarReader(ctx, cleanMember, tr, innerLimit, func(inner *tar.Reader) error {
 			_, valErr := validateStackTarStream(ctx, inner)
 			return valErr
@@ -216,7 +216,7 @@ func (e *Engine) verifyMatchingInnerMember(
 		}
 		*verifiedFiles = true
 	case manifest.HostFilesArchive:
-		innerLimit := effectiveInnerVerifyLimit(manifest.HostFilesUncompressedBytes, limits.MaxUncompressedBytes)
+		innerLimit := EffectiveInnerLimit(manifest.HostFilesUncompressedBytes, limits.MaxUncompressedBytes)
 		if err := e.streamDecompressTarReader(ctx, cleanMember, tr, innerLimit, func(inner *tar.Reader) error {
 			return validateHostTarStream(ctx, inner)
 		}); err != nil {
@@ -237,7 +237,8 @@ func ensureInnerArchivesVerified(manifest *Manifest, verifiedFiles, verifiedHost
 	return nil
 }
 
-func effectiveInnerVerifyLimit(declaredBytes, fallbackMax int64) int64 {
+// EffectiveInnerLimit returns declaredBytes capped to fallbackMax when positive, or fallbackMax otherwise.
+func EffectiveInnerLimit(declaredBytes, fallbackMax int64) int64 {
 	if declaredBytes > 0 && declaredBytes < fallbackMax {
 		return declaredBytes
 	}

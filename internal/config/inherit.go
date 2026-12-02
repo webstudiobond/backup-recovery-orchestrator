@@ -38,9 +38,6 @@ func resolveStack(global *GlobalConfig, profiles map[string]StackLayer, stack *S
 	if out.ComposeFile == "" {
 		out.ComposeFile = filepath.Join(out.StackDir, DefaultComposeName)
 	}
-	if out.User.Name == "" {
-		out.User.Name = out.Name
-	}
 	for i := range out.Databases {
 		if out.Databases[i].ID == "" && out.Databases[i].Service != "" {
 			out.Databases[i].ID = out.Databases[i].Service

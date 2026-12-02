@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/reverseproxy"
@@ -101,5 +102,43 @@ func validateBundleStacks(bundle *config.Bundle, knownDests map[string]struct{})
 		return fmt.Errorf("validate reverse proxy bundle: %w", err)
 	}
 
+	return validateHostFilesAgainstGlobalPaths(bundle)
+}
+
+func validateHostFilesAgainstGlobalPaths(bundle *config.Bundle) error {
+	globalPaths := []struct {
+		label string
+		path  string
+	}{
+		{label: "config_dir", path: bundle.ConfigDir},
+		{label: "conf_dir", path: bundle.Global.ConfDir},
+		{label: "profiles_dir", path: bundle.Global.ProfilesDir},
+		{label: "backup_root", path: bundle.Global.BackupRoot},
+		{label: "restore_work_dir", path: bundle.Global.RestoreWorkDir},
+		{label: "lock_file", path: bundle.Global.LockFile},
+	}
+
+	for sIdx := range bundle.Stacks {
+		st := &bundle.Stacks[sIdx]
+		for hIdx := range st.HostFiles {
+			cleanHost := filepath.Clean(st.HostFiles[hIdx].Path)
+			for _, gp := range globalPaths {
+				if gp.path == "" {
+					continue
+				}
+				if pathsOverlap(cleanHost, filepath.Clean(gp.path)) {
+					return fmt.Errorf("stack %q host_files[%d] %q overlaps protected %s %q", st.Name, hIdx, cleanHost, gp.label, gp.path)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+func pathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(a, b+sep) || strings.HasPrefix(b, a+sep)
 }

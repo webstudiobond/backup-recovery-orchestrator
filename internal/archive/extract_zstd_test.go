@@ -34,8 +34,8 @@ func TestExtractStackFilesCleanSlateWithLimitsSuccessAndSymlinks(t *testing.T) {
 	}
 
 	engine := NewEngine(&fakeArchiveRunner{})
-	if err := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), archivePath, stackDir, int64(len(rawTar))); err != nil {
-		t.Fatalf("ExtractStackFilesCleanSlateWithLimits error: %v", err)
+	if err := engine.ExtractStackFilesCleanSlate(context.Background(), archivePath, stackDir, int64(len(rawTar)), OwnerRemap{}); err != nil {
+		t.Fatalf("ExtractStackFilesCleanSlate error: %v", err)
 	}
 
 	info, err := os.Stat(filepath.Join(stackDir, "ro_dir"))
@@ -209,7 +209,7 @@ func TestExtractStackTarSecurityRejections(t *testing.T) {
 			}
 
 			engine := NewEngine(&fakeArchiveRunner{})
-			if err := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), archivePath, dstDir, tt.maxBytes); err == nil {
+			if err := engine.ExtractStackFilesCleanSlate(context.Background(), archivePath, dstDir, tt.maxBytes, OwnerRemap{}); err == nil {
 				t.Fatalf("expected security/limit rejection for %s", tt.name)
 			}
 			if gotKeep, readErr := readFileInDir(t, dstDir, "keep.txt"); readErr != nil || string(gotKeep) != "precious" {
@@ -218,7 +218,7 @@ func TestExtractStackTarSecurityRejections(t *testing.T) {
 
 			if tt.maxBytes == 0 {
 				_, directRoot := createTestDstRoot(t, filepath.Join(tmp, "direct_dst"))
-				if err := extractStackTarStream(context.Background(), tar.NewReader(bytes.NewReader(payload)), directRoot); err == nil {
+				if err := extractStackTarStream(context.Background(), tar.NewReader(bytes.NewReader(payload)), directRoot, OwnerRemap{}); err == nil {
 					t.Fatalf("expected direct extractStackTarStream rejection for %s", tt.name)
 				}
 			}
@@ -253,7 +253,7 @@ func TestExtractStackCapacityFailurePreservesLiveDir(t *testing.T) {
 	}
 
 	engine := NewEngine(&fakeArchiveRunner{})
-	err := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), archivePath, stackDir, 1<<20)
+	err := engine.ExtractStackFilesCleanSlate(context.Background(), archivePath, stackDir, 1<<20, OwnerRemap{})
 	if err == nil || !strings.Contains(err.Error(), "insufficient free space") {
 		t.Fatalf("expected insufficient free space error, got %v", err)
 	}
@@ -282,14 +282,14 @@ func TestStreamDecompressAndLimitedReaderEdgeCases(t *testing.T) {
 	if _, valErr := engine.ValidateStackArchiveFile(context.Background(), f, "closed.tar.zst", 1024); valErr == nil {
 		t.Fatal("expected seek error from closed file in ValidateStackArchiveFile")
 	}
-	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), f, "closed.tar.zst", filepath.Join(tmp, "dst"), 1024, StackTarStats{}, CapacityOptions{}); extErr == nil {
+	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), f, "closed.tar.zst", filepath.Join(tmp, "dst"), 1024, StackTarStats{}, CapacityOptions{}, OwnerRemap{}); extErr == nil {
 		t.Fatal("expected seek error from closed file in ExtractValidatedStackArchiveFile")
 	}
-	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), f, "unsafe.tar.zst", "/", 1024, StackTarStats{}, CapacityOptions{}); extErr == nil || !strings.Contains(extErr.Error(), "unsafe stack_dir") {
+	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), f, "unsafe.tar.zst", "/", 1024, StackTarStats{}, CapacityOptions{}, OwnerRemap{}); extErr == nil || !strings.Contains(extErr.Error(), "unsafe stack_dir") {
 		t.Fatal("expected unsafe stack_dir error in ExtractValidatedStackArchiveFile")
 	}
-	if extErr := engine.ExtractStackFilesCleanSlateWithLimits(context.Background(), filepath.Join(tmp, "absent_stack.tar.zst"), filepath.Join(tmp, "dst"), 1024); extErr == nil || !strings.Contains(extErr.Error(), "open compressed archive") {
-		t.Fatal("expected open compressed archive error in ExtractStackFilesCleanSlateWithLimits")
+	if extErr := engine.ExtractStackFilesCleanSlate(context.Background(), filepath.Join(tmp, "absent_stack.tar.zst"), filepath.Join(tmp, "dst"), 1024, OwnerRemap{}); extErr == nil || !strings.Contains(extErr.Error(), "open compressed archive") {
+		t.Fatal("expected open compressed archive error in ExtractStackFilesCleanSlate")
 	}
 
 	linkRoot, linkRootErr := os.OpenRoot(tmp)
@@ -317,7 +317,7 @@ func TestStreamDecompressAndLimitedReaderEdgeCases(t *testing.T) {
 	}
 	archivePipe = origPipe
 
-	if err := extractStackTarStream(canceledCtx, tar.NewReader(bytes.NewReader(nil)), nil); err == nil {
+	if err := extractStackTarStream(canceledCtx, tar.NewReader(bytes.NewReader(nil)), nil, OwnerRemap{}); err == nil {
 		t.Fatal("expected canceled context error in extractStackTarStream")
 	}
 }
@@ -353,7 +353,7 @@ func TestExtractValidatedStackOpenRootError(t *testing.T) {
 		return nil, errors.New("mock validated openRoot err")
 	}
 	t.Cleanup(func() { openRoot = origOpenRoot })
-	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), rootFile, "openroot.tar.zst", filepath.Join(tmp, "dst_openroot"), 1024, StackTarStats{}, CapacityOptions{AllowReclaim: false}); extErr == nil || !strings.Contains(extErr.Error(), "open stack_dir root") {
+	if extErr := engine.ExtractValidatedStackArchiveFile(context.Background(), rootFile, "openroot.tar.zst", filepath.Join(tmp, "dst_openroot"), 1024, StackTarStats{}, CapacityOptions{AllowReclaim: false}, OwnerRemap{}); extErr == nil || !strings.Contains(extErr.Error(), "open stack_dir root") {
 		t.Fatalf("expected open stack_dir root error, got %v", extErr)
 	}
 }
@@ -388,101 +388,5 @@ func TestLimitedByteReaderEdgeCases(t *testing.T) {
 	failMid := &limitedByteReader{r: &failingReader{err: errors.New("mid err")}, remaining: 4, limit: 4}
 	if _, err := failMid.Read(buf); err == nil || !strings.Contains(err.Error(), "read decompressed stream") {
 		t.Fatalf("expected mid read error, got %v", err)
-	}
-}
-
-func TestEnsureRootDirAndPendingMetadata(t *testing.T) {
-	tmp := t.TempDir()
-	root, err := os.OpenRoot(tmp)
-	if err != nil {
-		t.Fatalf("open root: %v", err)
-	}
-	t.Cleanup(func() {
-		if closeErr := root.Close(); closeErr != nil {
-			t.Errorf("close root: %v", closeErr)
-		}
-	})
-
-	if err := ensureRootDirNoSymlink(root, strings.Repeat("a", 300)); err == nil {
-		t.Fatal("expected Lstat non-ErrNotExist error for overlong component")
-	}
-
-	origMkdir := rootMkdir
-	t.Cleanup(func() {
-		rootMkdir = origMkdir
-	})
-	rootMkdir = func(*os.Root, string, os.FileMode) error {
-		return errors.New("simulated root mkdir failure")
-	}
-	if err := ensureRootDirNoSymlink(root, "mkdir_err_dir"); err == nil {
-		t.Fatal("expected rootMkdir error")
-	}
-	rootMkdir = origMkdir
-
-	if err := applyPendingDirMetadata(root, []pendingDirMeta{{relOS: "missing_dir", mode: 0o750}}); err == nil {
-		t.Fatal("expected Chmod error on missing directory")
-	}
-
-	var dirs []pendingDirMeta
-	symlinks := make(map[string]string)
-	if err := extractStackEntry(root, &tar.Header{Name: "abs_bad_sym", Typeflag: tar.TypeSymlink, Linkname: "/etc/fstab"}, bytes.NewReader(nil), "abs_bad_sym", &dirs, symlinks); err == nil || !strings.Contains(err.Error(), "unsafe symlink target") {
-		t.Fatalf("expected unsafe symlink target error in extractStackEntry, got %v", err)
-	}
-	if err := extractStackEntry(root, &tar.Header{Name: "bad_fifo", Typeflag: tar.TypeFifo, Mode: 0o600}, bytes.NewReader(nil), "bad_fifo", &dirs, symlinks); err == nil || !strings.Contains(err.Error(), "unsupported stack tar entry type") {
-		t.Fatalf("expected unsupported stack tar entry type error in extractStackEntry, got %v", err)
-	}
-}
-
-func TestApplyNumericOwnerAndTruncatedEntry(t *testing.T) {
-	tmp := t.TempDir()
-	fileForChown := "owned.txt"
-	if wErr := os.WriteFile(filepath.Join(tmp, fileForChown), []byte("x"), 0o600); wErr != nil {
-		t.Fatalf("write owned file: %v", wErr)
-	}
-	if wErr := os.MkdirAll(filepath.Join(tmp, "owned_dir"), 0o750); wErr != nil {
-		t.Fatalf("mkdir owned_dir: %v", wErr)
-	}
-
-	root, err := os.OpenRoot(tmp)
-	if err != nil {
-		t.Fatalf("open root: %v", err)
-	}
-	t.Cleanup(func() {
-		if closeErr := root.Close(); closeErr != nil {
-			t.Errorf("close root: %v", closeErr)
-		}
-	})
-
-	origEuid := currentEuid
-	origLchown := rootLchown
-	t.Cleanup(func() {
-		currentEuid = origEuid
-		rootLchown = origLchown
-	})
-
-	currentEuid = func() int { return 0 }
-	rootLchown = func(*os.Root, string, int, int) error {
-		return errors.New("simulated lchown failure")
-	}
-	if err := applyPendingDirMetadata(root, []pendingDirMeta{{relOS: "owned_dir", mode: 0o750, uid: 1000, gid: 1000}}); err == nil {
-		t.Fatal("expected applyNumericOwner failure in applyPendingDirMetadata")
-	}
-
-	rootLchown = func(*os.Root, string, int, int) error {
-		return nil
-	}
-	if err := applyNumericOwner(root, fileForChown, 1000, 1000); err != nil {
-		t.Fatalf("expected applyNumericOwner success, got %v", err)
-	}
-
-	truncatedTar := makeCustomTarBytes(t, []customTarEntry{
-		{header: &tar.Header{Name: "part.txt", Mode: 0o600, Typeflag: tar.TypeReg, Size: 10}, body: []byte("0123456789")},
-	})
-	tr := tar.NewReader(bytes.NewReader(truncatedTar[:517]))
-	if _, err := tr.Next(); err != nil {
-		t.Fatalf("next header: %v", err)
-	}
-	if err := writeRegularRootEntryNoFollow(root, "trunc.txt", tr, 0o600, 0, 0); err == nil {
-		t.Fatal("expected io.Copy error on truncated tar entry")
 	}
 }

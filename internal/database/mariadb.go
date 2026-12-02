@@ -9,33 +9,23 @@ import (
 
 const driverMariaDB = "mariadb"
 
-const mariaDumpContainerScript = `if [ -n "$1" ]; then u="$(cat "$1")"; else u="$2"; fi
-if [ -n "$3" ]; then d="$(cat "$3")"; else d="$4"; fi
-if [ -n "$5" ]; then p="$(cat "$5")"; export MYSQL_PWD="$p"; fi
-set -- --single-transaction --quick --skip-dump-date
-if [ -n "$6" ]; then set -- -h "$6" "$@"; fi
+func buildMariaContainerScript(initArgs, execBin string) string {
+	return containerSecretsScript("MYSQL_PWD", `set -- `+initArgs+`
+if [ -n "$h" ]; then set -- -h "$h" "$@"; fi
 if [ -n "$u" ]; then set -- -u "$u" "$@"; fi
 if [ -n "$d" ]; then set -- "$@" "$d"; fi
-exec mariadb-dump "$@"`
-
-const mariaImportContainerScript = `if [ -n "$1" ]; then u="$(cat "$1")"; else u="$2"; fi
-if [ -n "$3" ]; then d="$(cat "$3")"; else d="$4"; fi
-if [ -n "$5" ]; then p="$(cat "$5")"; export MYSQL_PWD="$p"; fi
-set --
-if [ -n "$6" ]; then set -- -h "$6" "$@"; fi
-if [ -n "$u" ]; then set -- -u "$u" "$@"; fi
-if [ -n "$d" ]; then set -- "$@" "$d"; fi
-exec mariadb "$@"`
+exec `+execBin+` "$@"`)
+}
 
 func (e *Engine) dumpMariaDB(ctx context.Context, composeFile string, db *config.DatabaseConfig, stdout io.Writer) error {
-	return e.execWithSecrets(ctx, composeFile, db, mariaDumpContainerScript, "MYSQL_PWD", func(creds resolvedCreds) []string {
-		return buildMariaDirectArgs("mariadb-dump", db.Host, creds.User, creds.Database, "--single-transaction", "--quick", "--skip-dump-date")
+	return e.execWithSecrets(ctx, composeFile, db, buildMariaContainerScript("--single-transaction --quick --skip-dump-date", "mariadb-dump"), func() []string {
+		return buildMariaDirectArgs("mariadb-dump", db.Host, db.DBUser, db.DBName, "--single-transaction", "--quick", "--skip-dump-date")
 	}, nil, stdout)
 }
 
 func (e *Engine) importMariaDB(ctx context.Context, composeFile string, db *config.DatabaseConfig, stdin io.Reader) error {
-	return e.execWithSecrets(ctx, composeFile, db, mariaImportContainerScript, "MYSQL_PWD", func(creds resolvedCreds) []string {
-		return buildMariaDirectArgs("mariadb", db.Host, creds.User, creds.Database)
+	return e.execWithSecrets(ctx, composeFile, db, buildMariaContainerScript("", "mariadb"), func() []string {
+		return buildMariaDirectArgs("mariadb", db.Host, db.DBUser, db.DBName)
 	}, stdin, nil)
 }
 

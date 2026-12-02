@@ -43,8 +43,6 @@ func TestStageAssembleVerifyAndUnpack(t *testing.T) {
 	}
 	manifest := Manifest{
 		StackName:    "app-beta",
-		StackDir:     "/home/app-beta",
-		ComposeFile:  "/home/app-beta/docker-compose.yaml",
 		FilesArchive: filesName,
 		User:         config.UserConfig{Name: "app-beta", UID: 1015, GID: 1015},
 		ReverseProxy: stackReverseProxy,

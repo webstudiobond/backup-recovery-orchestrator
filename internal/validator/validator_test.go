@@ -142,12 +142,42 @@ func TestValidateBundle(t *testing.T) {
 		t.Fatalf("expected cross-stack reverse proxy error, got %v", err)
 	}
 
+	overlapGlobal := validTestGlobalConfig()
+	overlapGlobal.ReverseProxyStack = ""
+	overlapGlobal.ConfDir = "/etc/external-bro-confd"
+	overlapGlobal.ProfilesDir = "/etc/external-bro-profiles"
+	overlapGlobal.RestoreWorkDir = "/var/bro-work"
+	overlapGlobal.LockFile = "/var/locks/bro.lock"
+	overlapGlobal.Destinations = []config.DestinationConfig{
+		{Name: "overlap_store", Type: config.DestTypeDir, BackupDir: "/var/backups_dir"},
+	}
+	for _, hostPath := range []string{
+		"/opt/bro-cfg/conf.d/app.json",
+		"/etc/external-bro-confd/site.json",
+		"/etc/external-bro-profiles/wp.json",
+		"/var/backups/stack/archive.tar",
+		"/var/bro-work/restore-1",
+		"/var/locks/bro.lock",
+	} {
+		overlapStack := validTestStackConfig()
+		overlapStack.Destinations = []string{"overlap_store"}
+		overlapStack.HostFiles = []config.HostFileConfig{{Path: hostPath, FileMode: "0600"}}
+		if _, err := ValidateBundle(&config.Bundle{
+			ConfigDir: "/opt/bro-cfg",
+			Global:    overlapGlobal,
+			Stacks:    []config.StackConfig{overlapStack},
+		}); err == nil || !strings.Contains(err.Error(), "overlaps protected") {
+			t.Fatalf("expected overlap error for host path %q, got %v", hostPath, err)
+		}
+	}
+
 	okGlobal := validTestGlobalConfig()
 	okGlobal.Destinations = []config.DestinationConfig{
 		{Name: "primary_store", Type: config.DestTypeDir, BackupDir: "/var/backups_dir"},
 	}
 	okStack := validTestStackConfig()
 	okStack.Destinations = []string{"primary_store"}
+	okStack.HostFiles = []config.HostFileConfig{{Path: "/etc/cron.d/ok_job", FileMode: "0400"}}
 	validated, err := ValidateBundle(&config.Bundle{
 		Global: okGlobal,
 		Stacks: []config.StackConfig{okStack},
@@ -201,8 +231,7 @@ func TestBundleImmutabilityAndDuplicateStacks(t *testing.T) {
 			Driver:  "postgres",
 			Service: "db",
 			Secrets: &config.DBSecretsConfig{
-				Source:   "host",
-				UserFile: "/var/validator/db_user",
+				UserFile: "/run/secrets/db_user",
 			},
 		},
 	}

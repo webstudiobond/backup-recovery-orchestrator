@@ -1,6 +1,7 @@
 package database
 
 import (
+	"path"
 	"path/filepath"
 	"testing"
 
@@ -44,7 +45,7 @@ func TestValidateDatabases(t *testing.T) {
 					ID:      "db_bad_secrets",
 					Driver:  driverMariaDB,
 					Service: "maria_svc",
-					Secrets: &config.DBSecretsConfig{Source: "invalid_src"},
+					Secrets: &config.DBSecretsConfig{},
 				},
 			},
 			wantErr: true,
@@ -120,34 +121,57 @@ func TestValidateDBSecrets(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "unsupported secrets source location",
+			name: "relative container secret path rejected",
 			secrets: &config.DBSecretsConfig{
-				Source:       "external_vault",
-				PasswordFile: filepath.Join(string(filepath.Separator), "etc", "auth_token_file"),
+				PasswordFile: filepath.Join("secrets", "auth_token_file"),
 			},
 			wantErr: true,
 		},
 		{
-			name: "all secret file paths empty rejected",
+			name: "uncleaned traversal secret path rejected",
 			secrets: &config.DBSecretsConfig{
-				Source: secretsSourceContainer,
+				UserFile: "/run/data/../etc/shadow",
 			},
+			wantErr: true,
+		},
+		{
+			name: "root secret path rejected",
+			secrets: &config.DBSecretsConfig{
+				UserFile: "/",
+			},
+			wantErr: true,
+		},
+		{
+			name: "whitespace in secret path rejected",
+			secrets: &config.DBSecretsConfig{
+				DBFile: " /run/secrets/db_name ",
+			},
+			wantErr: true,
+		},
+		{
+			name: "control character in secret path rejected",
+			secrets: &config.DBSecretsConfig{
+				PasswordFile: path.Join("/run", "secrets", "db\x00file"),
+			},
+			wantErr: true,
+		},
+		{
+			name:    "all secret file paths empty rejected",
+			secrets: &config.DBSecretsConfig{},
 			wantErr: true,
 		},
 		{
 			name: "valid container secrets with password file",
 			secrets: &config.DBSecretsConfig{
-				Source:       secretsSourceContainer,
-				PasswordFile: filepath.Join(string(filepath.Separator), "run", "secrets", "auth_token_file"),
+				PasswordFile: path.Join("/run", "secrets", "auth_token_file"),
 			},
 			wantErr: false,
 		},
 		{
-			name: "valid host secrets with user and db file",
+			name: "valid container secrets with user and db file",
 			secrets: &config.DBSecretsConfig{
-				Source:   secretsSourceHost,
-				UserFile: "/etc/secrets/db_user_spec",
-				DBFile:   "/etc/secrets/db_name_spec",
+				UserFile: "/run/secrets/db_user_spec",
+				DBFile:   "/run/secrets/db_name_spec",
 			},
 			wantErr: false,
 		},
