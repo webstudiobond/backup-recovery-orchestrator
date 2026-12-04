@@ -11,9 +11,8 @@ func (b *Bundle) Clone() Bundle {
 		return Bundle{}
 	}
 	return Bundle{
-		ConfigDir: b.ConfigDir,
-		Global:    cloneGlobalConfig(&b.Global),
-		Stacks:    cloneStacks(b.Stacks),
+		Global: cloneGlobalConfig(&b.Global),
+		Stacks: cloneStacks(b.Stacks),
 	}
 }
 

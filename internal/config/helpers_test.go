@@ -8,14 +8,14 @@ import (
 	"testing"
 )
 
-func loadTestBundle(ctx context.Context, t *testing.T, cfgPath string) (Bundle, error) {
+func loadTestBundle(ctx context.Context, t *testing.T, baseDir string) (Bundle, error) {
 	t.Helper()
 
-	global, err := LoadGlobal(ctx, cfgPath)
+	global, err := loadGlobalFromDir(ctx, baseDir)
 	if err != nil {
 		return Bundle{}, err
 	}
-	return LoadBundle(ctx, cfgPath, &global)
+	return loadBundleFromDir(ctx, baseDir, &global)
 }
 
 func writeTestFile(t *testing.T, path, content string) {

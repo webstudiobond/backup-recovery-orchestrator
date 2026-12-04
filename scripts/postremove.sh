@@ -10,7 +10,7 @@ DOC_DIR="${DOC_DIR:-/usr/share/doc/bro}"
 SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/bro-full.service}"
 TIMER_FILE="${TIMER_FILE:-/etc/systemd/system/bro-full.timer}"
 MODULES_FILE="${MODULES_FILE:-/etc/modules-load.d/lvm-snapshot.conf}"
-LOCK_FILE="${LOCK_FILE:-/run/lock/bro.lock}"
+RUN_DIR="${RUN_DIR:-/run/bro}"
 
 die() {
   local message
@@ -60,7 +60,7 @@ purge_residual_files() {
   test -f "${SERVICE_FILE}" && rm -f "${SERVICE_FILE}" 2>/dev/null || true
   test -f "${TIMER_FILE}" && rm -f "${TIMER_FILE}" 2>/dev/null || true
   test -f "${MODULES_FILE}" && rm -f "${MODULES_FILE}" 2>/dev/null || true
-  test -f "${LOCK_FILE}" && rm -f "${LOCK_FILE}" 2>/dev/null || true
+  test -d "${RUN_DIR}" && rm -rf "${RUN_DIR}" 2>/dev/null || true
 }
 
 main() {

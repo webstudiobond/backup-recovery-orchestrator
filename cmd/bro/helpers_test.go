@@ -12,7 +12,10 @@ import (
 	"testing"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/lock"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/orchestrator"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/validator"
 )
 
 type fakeCLIRunner struct{}
@@ -86,7 +89,15 @@ var (
 	testGroupPath  string
 )
 
-func mockNewOrchestrator(runner cmdexec.Runner) *orchestrator.Orchestrator {
+func mockLockAcquireOK(_ context.Context) (lockHandle, error) {
+	return fakeLockHandle{}, nil
+}
+
+func mockRawLockAcquireOK(_ context.Context) (*lock.FileLock, error) {
+	return &lock.FileLock{}, nil
+}
+
+func mockNewOrchestrator(runner cmdexec.Runner) commandOrchestrator {
 	orch := orchestrator.New(runner)
 	if testPasswdPath != "" {
 		orch.SysUser.PasswdPath = testPasswdPath
@@ -97,13 +108,42 @@ func mockNewOrchestrator(runner cmdexec.Runner) *orchestrator.Orchestrator {
 	return orch
 }
 
+type fakeSelfBackupOrchestrator struct {
+	*orchestrator.Orchestrator
+	execErr error
+}
+
+func (f fakeSelfBackupOrchestrator) SelfBackup(ctx context.Context, bundle *validator.Bundle, opts *orchestrator.SelfBackupOptions) error {
+	if opts != nil && opts.DryRun {
+		return f.Orchestrator.SelfBackup(ctx, bundle, opts)
+	}
+	if f.execErr != nil {
+		return f.execErr
+	}
+	if opts != nil && opts.Out != nil {
+		writeFormatted(opts.Out, "[backup] stack=bro-self\n")
+	}
+	return nil
+}
+
+type mockSelfBackupOrchFactory struct {
+	execErr error
+}
+
+func (m mockSelfBackupOrchFactory) build(runner cmdexec.Runner) commandOrchestrator {
+	return fakeSelfBackupOrchestrator{
+		Orchestrator: orchestrator.New(runner),
+		execErr:      m.execErr,
+	}
+}
+
 func writeAccountFixtures(t *testing.T, root string) (accountPath, groupPath string) {
 	t.Helper()
 
 	accountPath = filepath.Join(root, "accounts")
 	groupPath = filepath.Join(root, "groups")
-	usersLines := "root:x:0:0:root:/root:/bin/bash\napp-user:x:1011:1011::/home/app-user:/usr/sbin/nologin\n"
-	groupsLines := "root:x:0:\napp-user:x:1011:\n"
+	usersLines := "root:x:0:0:root:/root:/bin/bash\napp-user:x:1011:1011::/home/app-user:/usr/sbin/nologin\ngamma-user:x:1013:1013::/home/gamma-user:/usr/sbin/nologin\n"
+	groupsLines := "root:x:0:\napp-user:x:1011:\ngamma-user:x:1013:\n"
 	if err := os.WriteFile(accountPath, []byte(usersLines), 0o600); err != nil {
 		t.Fatalf("write test accounts: %v", err)
 	}
@@ -113,76 +153,161 @@ func writeAccountFixtures(t *testing.T, root string) (accountPath, groupPath str
 	return accountPath, groupPath
 }
 
-func writeFixtureConfig(t *testing.T, root string) string {
+func mockLoadBundleFail(_ context.Context) (*validator.Bundle, error) {
+	return nil, errors.New("simulated bundle load failure")
+}
+
+func mockLoadGlobalNotExist(_ context.Context) (config.GlobalConfig, error) {
+	return config.GlobalConfig{}, os.ErrNotExist
+}
+
+func mockLoadGlobalPermErr(_ context.Context) (config.GlobalConfig, error) {
+	return config.GlobalConfig{}, os.ErrPermission
+}
+
+type mockBundleLoader struct {
+	bundle *validator.Bundle
+}
+
+func (m mockBundleLoader) load(_ context.Context) (*validator.Bundle, error) {
+	return m.bundle, nil
+}
+
+type mockGlobalLoader struct {
+	global config.GlobalConfig
+}
+
+func (m *mockGlobalLoader) load(_ context.Context) (config.GlobalConfig, error) {
+	return m.global, nil
+}
+
+func setupCLIFixture(t *testing.T, root string) *validator.Bundle {
+	t.Helper()
+
+	validated := buildValidatedCLIBundle(t, root, filepath.Join(root, "backups"))
+	origLock := lockAcquire
+	origLoadBundle := loadBundle
+	origLoadGlobal := loadGlobal
+	lockAcquire = mockLockAcquireOK
+	loadBundle = (mockBundleLoader{bundle: validated}).load
+	loadGlobal = (&mockGlobalLoader{global: validated.Config().Global}).load
+	t.Cleanup(func() {
+		lockAcquire = origLock
+		loadBundle = origLoadBundle
+		loadGlobal = origLoadGlobal
+	})
+	return validated
+}
+
+func buildValidatedCLIBundle(t *testing.T, root, backupRoot string) *validator.Bundle {
 	t.Helper()
 
 	homeDir := filepath.Join(root, "home")
-	alphaHome := filepath.Join(homeDir, "app-alpha")
-	betaHome := filepath.Join(homeDir, "app-beta")
-	for _, dir := range []string{alphaHome, betaHome} {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
+	rpHome := filepath.Join(homeDir, "rp")
+	if err := os.MkdirAll(rpHome, 0o750); err != nil {
+		t.Fatalf("mkdir reverse proxy home: %v", err)
+	}
+
+	baseLVM := config.LVMConfig{
+		VGName:       "ubuntu-vg",
+		LVName:       "lv_home",
+		SnapshotName: "home_snap",
+		SnapshotSize: "35G",
+		MountPoint:   filepath.Join(root, "mnt", "snap"),
+	}
+	baseRetention := config.RetentionConfig{
+		LocalCount:  config.DefaultLocalRetention,
+		RemoteCount: config.DefaultRemoteRetain,
+	}
+
+	appSpecs := []struct {
+		name       string
+		userName   string
+		domainConf string
+		uid        uint32
+	}{
+		{name: "app-alpha", userName: "alpha-acct", domainConf: "status.example.com.conf", uid: 1012},
+		{name: "app-beta", userName: "app-user", domainConf: "beta.example.com.conf", uid: 1011},
+		{name: "app-gamma", userName: "gamma-user", domainConf: "gamma.example.com.conf", uid: 1013},
+		{name: "app-delta", userName: "delta-acct", domainConf: "delta.example.org.conf", uid: 1014},
+		{name: "app-epsilon", userName: "epsilon-acct", domainConf: "epsilon.example.net.conf", uid: 1015},
+	}
+
+	stacks := make([]config.StackConfig, 0, len(appSpecs)+1)
+	stacks = append(stacks, config.StackConfig{
+		Name:        "edge-rp",
+		Enabled:     false,
+		User:        config.UserConfig{Name: "rp-acct", UID: 1001, GID: 1001},
+		StackDir:    rpHome,
+		ComposeFile: filepath.Join(rpHome, config.DefaultComposeName),
+		LVM:         baseLVM,
+		ZstdLevel:   config.DefaultZstdLevel,
+		MinFreeGB:   config.DefaultMinFreeGB,
+		Retention:   baseRetention,
+		ReverseProxyProvider: &config.ReverseProxyProviderConfig{
+			Type:        "angie",
+			ServiceName: "proxy-svc",
+			CertsDir:    "data/certs",
+			DomainsDir:  "data/conf.d/domains",
+			StreamDir:   "data/conf.d/stream",
+		},
+	})
+
+	for _, spec := range appSpecs {
+		stackDir := filepath.Join(homeDir, spec.name)
+		if err := os.MkdirAll(stackDir, 0o750); err != nil {
 			t.Fatalf("mkdir home: %v", err)
 		}
-		bDir := filepath.Join(root, "backups", filepath.Base(dir))
+		bDir := filepath.Join(root, "backups", spec.name)
 		if err := os.MkdirAll(bDir, 0o750); err != nil {
 			t.Fatalf("mkdir backup: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(bDir, filepath.Base(dir)+"_2026-11-22_10-00-00.tar"), []byte("tar"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(bDir, spec.name+"_2026-11-22_10-00-00.tar"), []byte("tar"), 0o600); err != nil {
 			t.Fatalf("write tar: %v", err)
 		}
+		stacks = append(stacks, config.StackConfig{
+			Name:        spec.name,
+			Enabled:     true,
+			User:        config.UserConfig{Name: spec.userName, UID: spec.uid, GID: spec.uid},
+			StackDir:    stackDir,
+			ComposeFile: filepath.Join(stackDir, config.DefaultComposeName),
+			LVM:         baseLVM,
+			ZstdLevel:   config.DefaultZstdLevel,
+			MinFreeGB:   config.DefaultMinFreeGB,
+			Retention:   baseRetention,
+			Files:       config.FilesConfig{Excludes: []string{"*.tmp"}},
+			ReverseProxy: config.StackReverseProxyConfig{
+				DomainConfs: []string{spec.domainConf},
+			},
+		})
 	}
 
-	cfgPath := filepath.Join(root, "config.json")
-	globalJSON := `{
-  "backup_root": "` + filepath.Join(root, "backups") + `",
-  "lock_file": "` + filepath.Join(root, "bro.lock") + `",
-  "reverse_proxy_stack": "angie",
-  "destinations": [
-    {
-      "name": "remote-drive",
-      "type": "rclone",
-      "remote": "remote:bucket/backups"
-    }
-  ],
-  "lvm": {
-    "vg_name": "ubuntu-vg",
-    "lv_name": "lv_home",
-    "snapshot_name": "home_snap",
-    "snapshot_size": "35G",
-    "mount_point": "` + filepath.Join(root, "mnt", "snap") + `"
-  }
-}`
-	if err := os.WriteFile(cfgPath, []byte(globalJSON), 0o600); err != nil {
-		t.Fatalf("write config.json: %v", err)
+	raw := config.Bundle{
+		Global: config.GlobalConfig{
+			BackupRoot:        backupRoot,
+			ReverseProxyStack: "edge-rp",
+			Timezone:          config.DefaultTimezone,
+			ZstdLevel:         config.DefaultZstdLevel,
+			MinFreeGB:         config.DefaultMinFreeGB,
+			MaxArchiveGB:      config.DefaultMaxArchiveGB,
+			MaxUncompressedGB: config.DefaultMaxUncompressedGB,
+			Retention:         baseRetention,
+			Destinations: []config.DestinationConfig{
+				{
+					Name:           "remote-drive",
+					Type:           config.DestTypeRclone,
+					Remote:         "remote:bucket/backups",
+					WaitTimeoutSec: config.DefaultWaitTimeoutSec,
+				},
+			},
+			LVM: baseLVM,
+		},
+		Stacks: stacks,
 	}
 
-	profilesDir := filepath.Join(root, "profiles")
-	confDir := filepath.Join(root, "conf.d")
-	for _, dir := range []string{profilesDir, confDir} {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			t.Fatalf("mkdir %q: %v", dir, err)
-		}
+	validated, err := validator.ValidateBundle(&raw)
+	if err != nil {
+		t.Fatalf("ValidateBundle fixture failed: %v", err)
 	}
-
-	profileJSON := `{"files":{"excludes":["*.tmp"]}}`
-	if err := os.WriteFile(filepath.Join(profilesDir, "base.json"), []byte(profileJSON), 0o600); err != nil {
-		t.Fatalf("write profile: %v", err)
-	}
-
-	stackJSON := `{"extends":"base","user":{"name":"app-alpha","uid":1012,"gid":1012},"stack_dir":"` + alphaHome + `","reverse_proxy":{"domain_confs":["status.example.com.conf"]}}`
-	if err := os.WriteFile(filepath.Join(confDir, "app-alpha.json"), []byte(stackJSON), 0o600); err != nil {
-		t.Fatalf("write stack: %v", err)
-	}
-
-	betaStackJSON := `{"extends":"base","user":{"name":"app-user","uid":1011,"gid":1011},"stack_dir":"` + betaHome + `","reverse_proxy":{"domain_confs":["beta.example.com.conf"]}}`
-	if err := os.WriteFile(filepath.Join(confDir, "app-beta.json"), []byte(betaStackJSON), 0o600); err != nil {
-		t.Fatalf("write beta stack: %v", err)
-	}
-
-	reverseProxyStackJSON := `{"enabled":false,"user":{"name":"angie","uid":1001,"gid":1001},"stack_dir":"` + filepath.Join(homeDir, "angie") + `","reverse_proxy_provider":{"type":"angie","service_name":"angie","certs_dir":"data/certs","domains_dir":"data/conf.d/domains","stream_dir":"data/conf.d/stream"}}`
-	if err := os.WriteFile(filepath.Join(confDir, "angie.json"), []byte(reverseProxyStackJSON), 0o600); err != nil {
-		t.Fatalf("write reverse-proxy stack: %v", err)
-	}
-
-	return cfgPath
+	return validated
 }

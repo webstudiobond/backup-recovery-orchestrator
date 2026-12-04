@@ -31,11 +31,6 @@ func TestValidateGlobalConfig(t *testing.T) {
 			wantErr: "restore_work_dir",
 		},
 		{
-			name:    "relative lock_file path",
-			modify:  func(c *config.GlobalConfig) { c.LockFile = "relative/lock.file" },
-			wantErr: "lock_file",
-		},
-		{
 			name:    "zero max_archive_gb",
 			modify:  func(c *config.GlobalConfig) { c.MaxArchiveGB = 0 },
 			wantErr: "max_archive_gb",

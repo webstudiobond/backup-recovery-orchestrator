@@ -105,7 +105,7 @@ func TestApplyDACErrors(t *testing.T) {
 	}
 
 	errCases := []struct {
-		setup   func(t *testing.T, b *config.Bundle)
+		setup   func(t *testing.T, root string, b *config.Bundle)
 		name    string
 		stack   string
 		wantErr string
@@ -127,7 +127,7 @@ func TestApplyDACErrors(t *testing.T) {
 		},
 		{
 			name: "missing host user rejected",
-			setup: func(_ *testing.T, b *config.Bundle) {
+			setup: func(_ *testing.T, _ string, b *config.Bundle) {
 				b.Stacks[0].User = config.UserConfig{Name: "ghost", UID: 1099, GID: 1099}
 			},
 			stack:   stackName,
@@ -135,7 +135,7 @@ func TestApplyDACErrors(t *testing.T) {
 		},
 		{
 			name: "uid mismatch rejected",
-			setup: func(_ *testing.T, b *config.Bundle) {
+			setup: func(_ *testing.T, _ string, b *config.Bundle) {
 				b.Stacks[0].User.UID = 1999
 			},
 			stack:   stackName,
@@ -143,16 +143,16 @@ func TestApplyDACErrors(t *testing.T) {
 		},
 		{
 			name: "missing stack dir rejected",
-			setup: func(_ *testing.T, b *config.Bundle) {
-				b.Stacks[0].StackDir = filepath.Join(b.ConfigDir, "missing_stack_dir")
+			setup: func(_ *testing.T, root string, b *config.Bundle) {
+				b.Stacks[0].StackDir = filepath.Join(root, "missing_stack_dir")
 			},
 			stack:   stackName,
 			wantErr: "directory",
 		},
 		{
 			name: "file stack dir rejected",
-			setup: func(t *testing.T, b *config.Bundle) {
-				filePath := filepath.Join(b.ConfigDir, "stack_as_file")
+			setup: func(t *testing.T, root string, b *config.Bundle) {
+				filePath := filepath.Join(root, "stack_as_file")
 				if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
 					t.Fatalf("write file: %v", err)
 				}
@@ -163,7 +163,7 @@ func TestApplyDACErrors(t *testing.T) {
 		},
 		{
 			name: "stack DAC missing non-optional target rejected",
-			setup: func(_ *testing.T, b *config.Bundle) {
+			setup: func(_ *testing.T, _ string, b *config.Bundle) {
 				b.Stacks[0].DAC = []config.DACRule{
 					{Path: "missing_subpath", Owner: "1001:1001", FileMode: "0600"},
 				}
@@ -173,9 +173,9 @@ func TestApplyDACErrors(t *testing.T) {
 		},
 		{
 			name: "host_files DAC non-existent path rejected",
-			setup: func(_ *testing.T, b *config.Bundle) {
+			setup: func(_ *testing.T, root string, b *config.Bundle) {
 				b.Stacks[0].HostFiles = []config.HostFileConfig{
-					{Path: filepath.Join(filepath.Dir(b.ConfigDir), "missing_host_file"), Owner: "1002:1002", FileMode: "0600", Optional: false},
+					{Path: filepath.Join(root, "missing_host_file"), Owner: "1002:1002", FileMode: "0600", Optional: false},
 				}
 			},
 			stack:   stackName,
@@ -186,9 +186,10 @@ func TestApplyDACErrors(t *testing.T) {
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			b := buildTestBundle(t, t.TempDir(), stackName)
+			tcRoot := t.TempDir()
+			b := buildTestBundle(t, tcRoot, stackName)
 			if tc.setup != nil {
-				tc.setup(t, &b)
+				tc.setup(t, tcRoot, &b)
 			}
 			applyErr := orch.ApplyDAC(ctx, mustValidateBundle(t, &b), &DACOptions{Stack: tc.stack, DryRun: true})
 			if applyErr == nil || !strings.Contains(applyErr.Error(), tc.wantErr) {

@@ -162,7 +162,8 @@ func newTestOrchestrator(runner *fakeOrchRunner, pPath, gPath string, statFSType
 		SysUser:    &sysuser.Manager{Runner: runner, PasswdPath: pPath, GroupPath: gPath},
 		DAC:        dacApplier,
 		Now:        func() time.Time { return time.Date(2026, 11, 16, 15, 0, 0, 0, time.UTC) },
-		SystemdDir: filepath.Join(filepath.Dir(pPath), "etc", "systemd", "system"),
+		configDir:  filepath.Join(filepath.Dir(pPath), "etc", "bro"),
+		systemdDir: filepath.Join(filepath.Dir(pPath), "etc", "systemd", "system"),
 	}
 }
 
@@ -224,10 +225,8 @@ func buildTestBundle(t *testing.T, root, stackName string) config.Bundle {
 	}
 
 	return config.Bundle{
-		ConfigDir: cfgDir,
 		Global: config.GlobalConfig{
 			BackupRoot:        filepath.Join(root, "backups"),
-			LockFile:          filepath.Join(root, "bro.lock"),
 			MaxArchiveGB:      config.DefaultMaxArchiveGB,
 			MaxUncompressedGB: config.DefaultMaxUncompressedGB,
 			MinFreeGB:         10,

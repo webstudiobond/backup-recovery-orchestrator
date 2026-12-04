@@ -53,7 +53,7 @@ func TestProfileVarsExpansion(t *testing.T) {
   }
 }`)
 
-	bundle, err := loadTestBundle(context.Background(), t, cfgPath)
+	bundle, err := loadTestBundle(context.Background(), t, dir)
 	if err != nil {
 		t.Fatalf("LoadBundle failed: %v", err)
 	}

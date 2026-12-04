@@ -79,10 +79,10 @@ test_postremove_purge() {
   local srv_file="${tmp_dir}/srv.service"
   local tmr_file="${tmp_dir}/tmr.timer"
   local mod_file="${tmp_dir}/mod.conf"
-  local lck_file="${tmp_dir}/lck.lock"
+  local run_dir="${tmp_dir}/run/bro"
 
-  mkdir -p "${cfg_dir}" "${doc_dir}"
-  touch "${srv_file}" "${tmr_file}" "${mod_file}" "${lck_file}"
+  mkdir -p "${cfg_dir}" "${doc_dir}" "${run_dir}"
+  touch "${srv_file}" "${tmr_file}" "${mod_file}" "${run_dir}/bro.lock"
 
   (
     CONFIG_DIR="${cfg_dir}" \
@@ -90,7 +90,7 @@ test_postremove_purge() {
       SERVICE_FILE="${srv_file}" \
       TIMER_FILE="${tmr_file}" \
       MODULES_FILE="${mod_file}" \
-      LOCK_FILE="${lck_file}" \
+      RUN_DIR="${run_dir}" \
       main purge
   )
   assert_successful_code
@@ -100,7 +100,7 @@ test_postremove_purge() {
   assert_file_not_exists "${srv_file}"
   assert_file_not_exists "${tmr_file}"
   assert_file_not_exists "${mod_file}"
-  assert_file_not_exists "${lck_file}"
+  assert_file_not_exists "${run_dir}"
 
   rm -rf "${tmp_dir}"
 }

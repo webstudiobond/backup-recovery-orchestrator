@@ -2,8 +2,6 @@ package config
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +16,6 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
 
 	writeTestFile(t, globalPath, `{
   "backup_root": "/backups",
-  "lock_file": "/run/lock/bro.lock",
   "zstd_level": 6,
   "min_free_gb": 15,
   "lvm": {
@@ -165,7 +162,7 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
   }
 }`)
 
-	bundle, err := loadTestBundle(context.Background(), t, globalPath)
+	bundle, err := loadTestBundle(context.Background(), t, root)
 	if err != nil {
 		t.Fatalf("unexpected error loading bundle: %v", err)
 	}
@@ -232,9 +229,9 @@ func TestMaxUncompressedGBDefaultsAndExplicit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfgPath := filepath.Join(t.TempDir(), "global.json")
-			writeTestFile(t, cfgPath, tc.jsonBody)
-			got, err := LoadGlobal(ctx, cfgPath)
+			baseDir := t.TempDir()
+			writeTestFile(t, filepath.Join(baseDir, configFileName), tc.jsonBody)
+			got, err := loadGlobalFromDir(ctx, baseDir)
 			if err != nil {
 				t.Fatalf("LoadGlobal unexpected error: %v", err)
 			}
@@ -263,53 +260,12 @@ func TestLoadBundleContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := LoadBundle(ctx, filepath.Join(t.TempDir(), "config.json"), &GlobalConfig{})
+	_, err := loadBundleFromDir(ctx, t.TempDir(), &GlobalConfig{})
 	if err == nil {
 		t.Fatalf("expected error for canceled context, got nil")
 	}
-	if _, nilErr := LoadBundle(context.Background(), "config.json", nil); nilErr == nil {
+	if _, nilErr := loadBundleFromDir(context.Background(), t.TempDir(), nil); nilErr == nil {
 		t.Fatalf("expected error for nil global config, got nil")
-	}
-}
-
-func TestResolveConfigDir(t *testing.T) {
-	cases := []struct {
-		name       string
-		input      string
-		wantSuffix string
-		mockAbsErr bool
-	}{
-		{
-			name:       "successful absolute path resolution",
-			input:      "configs/app.json",
-			mockAbsErr: false,
-		},
-		{
-			name:       "fallback to dir on filepath abs error",
-			input:      "configs/app.json",
-			wantSuffix: "configs",
-			mockAbsErr: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.mockAbsErr {
-				orig := filepathAbs
-				filepathAbs = func(string) (string, error) {
-					return "", errors.New("abs error")
-				}
-				defer func() { filepathAbs = orig }()
-			}
-
-			got := resolveConfigDir(tc.input)
-			if tc.mockAbsErr && got != tc.wantSuffix {
-				t.Fatalf("expected fallback dir %q, got %q", tc.wantSuffix, got)
-			}
-			if !tc.mockAbsErr && got == "" {
-				t.Fatalf("expected non-empty config dir")
-			}
-		})
 	}
 }
 
@@ -349,7 +305,6 @@ func TestLoadStacksErrorsAndFiltering(t *testing.T) {
 
 	root := t.TempDir()
 	global := GlobalConfig{
-		ConfDir:   filepath.Join(root, "absent_conf_d"),
 		ZstdLevel: 3,
 		MinFreeGB: 5,
 		Retention: RetentionConfig{
@@ -365,14 +320,13 @@ func TestLoadStacksErrorsAndFiltering(t *testing.T) {
 		},
 	}
 
-	if _, err := loadStacks(&global, nil); err == nil {
+	if _, err := loadStacks(filepath.Join(root, "absent_conf_d"), &global, nil); err == nil {
 		t.Fatalf("expected error for missing conf_dir, got nil")
 	}
 
 	confFile := filepath.Join(root, "file_as_conf_dir.txt")
 	writeTestFile(t, confFile, "file")
-	global.ConfDir = confFile
-	if _, err := loadStacks(&global, nil); err == nil {
+	if _, err := loadStacks(confFile, &global, nil); err == nil {
 		t.Fatalf("expected error for regular file as conf_dir, got nil")
 	}
 
@@ -381,8 +335,7 @@ func TestLoadStacksErrorsAndFiltering(t *testing.T) {
 	writeTestFile(t, filepath.Join(validConfDir, "ignore.txt"), "text")
 	writeTestFile(t, filepath.Join(validConfDir, "app.json"), "{}")
 
-	global.ConfDir = validConfDir
-	stacks, err := loadStacks(&global, nil)
+	stacks, err := loadStacks(validConfDir, &global, nil)
 	if err != nil {
 		t.Fatalf("unexpected error loading valid stacks: %v", err)
 	}
@@ -392,8 +345,7 @@ func TestLoadStacksErrorsAndFiltering(t *testing.T) {
 
 	badConfDir := filepath.Join(root, "conf_bad")
 	writeTestFile(t, filepath.Join(badConfDir, "bad name.json"), "{}")
-	global.ConfDir = badConfDir
-	if _, err := loadStacks(&global, nil); err == nil {
+	if _, err := loadStacks(badConfDir, &global, nil); err == nil {
 		t.Fatalf("expected validation error for invalid stack file name, got nil")
 	}
 }
@@ -407,13 +359,9 @@ func TestDecodeStrictJSONFileAndGlobalConfig(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	absProfilesDir := filepath.Join(dir, "abs_profiles")
-	absConfDir := filepath.Join(dir, "abs_conf_d")
 	cfgPath := filepath.Join(dir, "config.json")
 
-	writeTestFile(t, cfgPath, fmt.Sprintf(`{
-		"profiles_dir": %q,
-		"conf_dir": %q,
+	writeTestFile(t, cfgPath, `{
 		"lvm": {
 			"vg_name": "vg_main",
 			"lv_name": "lv_main",
@@ -421,14 +369,11 @@ func TestDecodeStrictJSONFileAndGlobalConfig(t *testing.T) {
 			"snapshot_size": "10G",
 			"mount_point": "/mnt/main"
 		}
-	}`, absProfilesDir, absConfDir))
+	}`)
 
 	global, err := loadGlobalConfig(cfgPath)
 	if err != nil {
 		t.Fatalf("unexpected error loading global config: %v", err)
-	}
-	if global.ProfilesDir != absProfilesDir || global.ConfDir != absConfDir {
-		t.Fatalf("expected absolute paths to be preserved, got profiles=%q conf=%q", global.ProfilesDir, global.ConfDir)
 	}
 	if global.MaxArchiveGB != DefaultMaxArchiveGB || global.RestoreWorkDir != "" {
 		t.Fatalf("expected default max_archive_gb=%d and empty restore_work_dir, got %d and %q", DefaultMaxArchiveGB, global.MaxArchiveGB, global.RestoreWorkDir)
@@ -462,8 +407,7 @@ func TestLoadBundleWithProfilesError(t *testing.T) {
 	badProfilesDir := filepath.Join(dir, "profiles")
 	writeTestFile(t, filepath.Join(badProfilesDir, "bad.json"), "{corrupted")
 	cfgPath := filepath.Join(dir, "config.json")
-	writeTestFile(t, cfgPath, fmt.Sprintf(`{
-		"profiles_dir": %q,
+	writeTestFile(t, cfgPath, `{
 		"lvm": {
 			"vg_name": "vg",
 			"lv_name": "lv",
@@ -471,9 +415,9 @@ func TestLoadBundleWithProfilesError(t *testing.T) {
 			"snapshot_size": "5G",
 			"mount_point": "/mnt"
 		}
-	}`, badProfilesDir))
+	}`)
 
-	if _, err := loadTestBundle(context.Background(), t, cfgPath); err == nil {
+	if _, err := loadTestBundle(context.Background(), t, dir); err == nil {
 		t.Fatalf("expected LoadBundle to fail when profile decoding fails, got nil")
 	}
 }
@@ -494,6 +438,21 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 			name:        "unknown field in global config",
 			globalJSON:  `{"unknown_key": true}`,
 			errContains: "unknown field",
+		},
+		{
+			name:        "removed lock_file field rejected in global config",
+			globalJSON:  `{"lock_file": "/run/bro/bro.lock"}`,
+			errContains: `unknown field "lock_file"`,
+		},
+		{
+			name:        "removed profiles_dir field rejected in global config",
+			globalJSON:  `{"profiles_dir": "/tmp/profiles"}`,
+			errContains: `unknown field "profiles_dir"`,
+		},
+		{
+			name:        "removed conf_dir field rejected in global config",
+			globalJSON:  `{"conf_dir": "/tmp/conf.d"}`,
+			errContains: `unknown field "conf_dir"`,
 		},
 		{
 			name:        "missing profile",
@@ -575,7 +534,7 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 				}
 			}
 
-			_, err := loadTestBundle(context.Background(), t, cfgPath)
+			_, err := loadTestBundle(context.Background(), t, dir)
 			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 				t.Fatalf("expected error containing %q, got %v", tc.errContains, err)
 			}
@@ -589,14 +548,12 @@ func TestLoadGlobalStandalone(t *testing.T) {
 	ctx := context.Background()
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := LoadGlobal(canceledCtx, "/nonexistent/config.json"); err == nil {
+	if _, err := loadGlobalFromDir(canceledCtx, "/nonexistent"); err == nil {
 		t.Fatal("expected canceled context error from LoadGlobal")
 	}
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "standalone.json")
-	writeTestFile(t, cfgPath, fmt.Sprintf(`{
-		"conf_dir": %q,
+	writeTestFile(t, filepath.Join(dir, configFileName), `{
 		"max_archive_gb": 300,
 		"lvm": {
 			"vg_name": "vg_dr",
@@ -605,11 +562,11 @@ func TestLoadGlobalStandalone(t *testing.T) {
 			"snapshot_size": "5G",
 			"mount_point": "/mnt/dr"
 		}
-	}`, filepath.Join(dir, "missing_conf_d")))
+	}`)
 
-	global, err := LoadGlobal(ctx, cfgPath)
+	global, err := loadGlobalFromDir(ctx, dir)
 	if err != nil {
-		t.Fatalf("expected LoadGlobal to succeed without conf_dir, got: %v", err)
+		t.Fatalf("expected LoadGlobal to succeed without conf.d, got: %v", err)
 	}
 	if global.MaxArchiveGB != 300 || global.MinFreeGB != DefaultMinFreeGB {
 		t.Fatalf("unexpected global config limits: max_archive_gb=%d min_free_gb=%d", global.MaxArchiveGB, global.MinFreeGB)
@@ -617,9 +574,20 @@ func TestLoadGlobalStandalone(t *testing.T) {
 }
 
 func TestLoadExampleConfigs(t *testing.T) {
-	t.Parallel()
+	if defaultConfigDir != "/etc/bro" {
+		t.Fatalf("expected defaultConfigDir /etc/bro, got %q", defaultConfigDir)
+	}
 
-	bundle, err := loadTestBundle(context.Background(), t, filepath.Join("..", "..", "examples", "etc", "bro", "config.json"))
+	origConfigDir := configDir
+	configDir = filepath.Join("..", "..", "examples", "etc", "bro")
+	t.Cleanup(func() { configDir = origConfigDir })
+
+	ctx := context.Background()
+	global, err := LoadGlobal(ctx)
+	if err != nil {
+		t.Fatalf("expected example global config to load cleanly, got: %v", err)
+	}
+	bundle, err := LoadBundle(ctx, &global)
 	if err != nil {
 		t.Fatalf("expected example bundle to load cleanly, got: %v", err)
 	}

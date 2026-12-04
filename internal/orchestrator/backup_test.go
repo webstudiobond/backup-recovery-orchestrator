@@ -269,15 +269,15 @@ func TestBackupOptionsAndValidation(t *testing.T) {
 		t.Fatalf("dry-run with explicit stack failed: %v", err)
 	}
 
-	origSystemd := orch.SystemdDir
-	orch.SystemdDir = filepath.Join(root, "file_not_dir")
-	if err := os.WriteFile(orch.SystemdDir, []byte("x"), 0o600); err != nil {
+	origSystemd := orch.systemdDir
+	orch.systemdDir = filepath.Join(root, "file_not_dir")
+	if err := os.WriteFile(orch.systemdDir, []byte("x"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	if err := orch.Backup(ctx, validated, &BackupOptions{DryRun: true, Out: io.Discard}); err == nil {
 		t.Fatal("expected error in dry run self backup")
 	}
-	orch.SystemdDir = origSystemd
+	orch.systemdDir = origSystemd
 
 	callCount := 0
 	breakCtx, breakCancel := context.WithCancel(ctx)

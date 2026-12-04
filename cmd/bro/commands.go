@@ -11,22 +11,32 @@ import (
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
-	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/orchestrator"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/validator"
 )
 
+type commandOrchestrator interface {
+	Backup(ctx context.Context, bundle *validator.Bundle, opts *orchestrator.BackupOptions) error
+	SelfBackup(ctx context.Context, bundle *validator.Bundle, opts *orchestrator.SelfBackupOptions) error
+	Sync(ctx context.Context, bundle *validator.Bundle, opts *orchestrator.SyncOptions) error
+	Restore(ctx context.Context, bundle *validator.Bundle, opts *orchestrator.RestoreOptions) error
+	ApplyDAC(ctx context.Context, bundle *validator.Bundle, opts *orchestrator.DACOptions) error
+}
+
+func defaultNewOrchestrator(runner cmdexec.Runner) commandOrchestrator {
+	return orchestrator.New(runner)
+}
+
 var (
-	jsonMarshalIndent       = json.MarshalIndent
-	newOrchestrator         = orchestrator.New
-	osStat                  = os.Stat
-	defaultVerifyConfigPath = config.DefaultConfigPath
+	jsonMarshalIndent = json.MarshalIndent
+	newOrchestrator   = defaultNewOrchestrator
+	loadBundle        = validator.LoadBundle
+	loadGlobal        = validator.LoadGlobal
 )
 
 func runBackupCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 	allFlag := fs.Bool("all", false, "back up all enabled stacks")
 	noSync := fs.Bool("no-sync", false, "skip offsite FUSE synchronization")
 	dryRun := fs.Bool("dry-run", false, "preview backup plan without modifying data")
@@ -42,7 +52,7 @@ func runBackupCmd(ctx context.Context, args []string, out, errOut io.Writer, run
 		return errors.New("cannot combine --all with explicit stack names")
 	}
 
-	bundle, err := validator.LoadBundle(ctx, *cfgPath)
+	bundle, err := loadBundle(ctx)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
@@ -63,13 +73,12 @@ func runBackupCmd(ctx context.Context, args []string, out, errOut io.Writer, run
 	if *dryRun {
 		return execFn()
 	}
-	return withExclusiveLock(ctx, bundle.Config().Global.LockFile, errOut, execFn)
+	return withExclusiveLock(ctx, errOut, execFn)
 }
 
 func runSelfBackupCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("selfbackup", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 	noSync := fs.Bool("no-sync", false, "skip offsite FUSE synchronization")
 	dryRun := fs.Bool("dry-run", false, "preview selfbackup plan without modifying data")
 
@@ -81,7 +90,7 @@ func runSelfBackupCmd(ctx context.Context, args []string, out, errOut io.Writer,
 		return fmt.Errorf("selfbackup does not accept positional arguments: %v", pos)
 	}
 
-	bundle, err := validator.LoadBundle(ctx, *cfgPath)
+	bundle, err := loadBundle(ctx)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
@@ -101,13 +110,12 @@ func runSelfBackupCmd(ctx context.Context, args []string, out, errOut io.Writer,
 	if *dryRun {
 		return execFn()
 	}
-	return withExclusiveLock(ctx, bundle.Config().Global.LockFile, errOut, execFn)
+	return withExclusiveLock(ctx, errOut, execFn)
 }
 
 func runSyncCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 	allFlag := fs.Bool("all", false, "synchronize all enabled stacks")
 	destName := fs.String("destination", "", "optional single destination name")
 
@@ -122,13 +130,13 @@ func runSyncCmd(ctx context.Context, args []string, out, errOut io.Writer, runne
 		return errors.New("cannot combine --all with explicit stack names")
 	}
 
-	bundle, err := validator.LoadBundle(ctx, *cfgPath)
+	bundle, err := loadBundle(ctx)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
 
 	orch := newOrchestrator(runner)
-	return withExclusiveLock(ctx, bundle.Config().Global.LockFile, errOut, func() error {
+	return withExclusiveLock(ctx, errOut, func() error {
 		if syncErr := orch.Sync(ctx, bundle, &orchestrator.SyncOptions{
 			Out:         out,
 			Destination: *destName,
@@ -143,7 +151,6 @@ func runSyncCmd(ctx context.Context, args []string, out, errOut io.Writer, runne
 func runRestoreCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 	archiveFlag := fs.String("f", "", "path to backup archive (.tar)")
 	dryRun := fs.Bool("dry-run", false, "validate archive and print restore plan without modifying host")
 	reverseProxyMode := fs.String("reverse-proxy", orchestrator.RestoreModeNone, "reverse-proxy restore policy: none or all")
@@ -164,7 +171,7 @@ func runRestoreCmd(ctx context.Context, args []string, out, errOut io.Writer, ru
 		return archErr
 	}
 
-	bundle, err := validator.LoadBundle(ctx, *cfgPath)
+	bundle, err := loadBundle(ctx)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
@@ -191,13 +198,12 @@ func runRestoreCmd(ctx context.Context, args []string, out, errOut io.Writer, ru
 	if *dryRun {
 		return execFn()
 	}
-	return withExclusiveLock(ctx, bundle.Config().Global.LockFile, errOut, execFn)
+	return withExclusiveLock(ctx, errOut, execFn)
 }
 
 func runDACCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("dac", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 	dryRun := fs.Bool("dry-run", false, "preview DAC ownership and mode changes without modifying host")
 
 	stacks, parseErr := parseFlagsWithPositional(fs, args)
@@ -208,7 +214,7 @@ func runDACCmd(ctx context.Context, args []string, out, errOut io.Writer, runner
 		return errors.New("dac requires exactly one <stack> argument")
 	}
 
-	bundle, err := validator.LoadBundle(ctx, *cfgPath)
+	bundle, err := loadBundle(ctx)
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
@@ -228,13 +234,12 @@ func runDACCmd(ctx context.Context, args []string, out, errOut io.Writer, runner
 	if *dryRun {
 		return execFn()
 	}
-	return withExclusiveLock(ctx, bundle.Config().Global.LockFile, errOut, execFn)
+	return withExclusiveLock(ctx, errOut, execFn)
 }
 
 func runVerifyCmd(ctx context.Context, args []string, out, errOut io.Writer, runner cmdexec.Runner) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	cfgPath := fs.String("config", "", "optional path to global config.json (defaults to "+config.DefaultConfigPath+" if present)")
 	archiveFlag := fs.String("f", "", "path to backup archive (.tar)")
 	pos, parseErr := parseFlagsWithPositional(fs, args)
 	if parseErr != nil {
@@ -246,7 +251,7 @@ func runVerifyCmd(ctx context.Context, args []string, out, errOut io.Writer, run
 		return archErr
 	}
 
-	limits, limErr := resolveVerifyLimits(ctx, *cfgPath)
+	limits, limErr := resolveVerifyLimits(ctx)
 	if limErr != nil {
 		return limErr
 	}
@@ -266,20 +271,12 @@ func runVerifyCmd(ctx context.Context, args []string, out, errOut io.Writer, run
 	return nil
 }
 
-func resolveVerifyLimits(ctx context.Context, cfgPath string) (archive.ContainerLimits, error) {
-	targetPath := cfgPath
-	if targetPath == "" {
-		_, statErr := osStat(defaultVerifyConfigPath)
-		if errors.Is(statErr, os.ErrNotExist) {
+func resolveVerifyLimits(ctx context.Context) (archive.ContainerLimits, error) {
+	global, err := loadGlobal(ctx)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return archive.ContainerLimits{}, nil
 		}
-		if statErr != nil {
-			return archive.ContainerLimits{}, fmt.Errorf("stat default configuration %q: %w", defaultVerifyConfigPath, statErr)
-		}
-		targetPath = defaultVerifyConfigPath
-	}
-	global, err := validator.LoadGlobal(ctx, targetPath)
-	if err != nil {
 		return archive.ContainerLimits{}, fmt.Errorf("load configuration: %w", err)
 	}
 	return archive.ContainerLimitsFromConfig(global.MaxArchiveGB, global.EffectiveMaxUncompressedGB()), nil
@@ -294,11 +291,13 @@ func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer) err
 	case "validate":
 		fs := flag.NewFlagSet("config validate", flag.ContinueOnError)
 		fs.SetOutput(errOut)
-		cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 		if err := fs.Parse(args[1:]); err != nil {
 			return fmt.Errorf("parse config validate flags: %w", err)
 		}
-		bundle, err := validator.LoadBundle(ctx, *cfgPath)
+		if fs.NArg() > 0 {
+			return fmt.Errorf("config validate does not accept positional arguments: %v", fs.Args())
+		}
+		bundle, err := loadBundle(ctx)
 		if err != nil {
 			return fmt.Errorf("config validation failed: %w", err)
 		}
@@ -309,7 +308,6 @@ func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer) err
 	case "show":
 		fs := flag.NewFlagSet("config show", flag.ContinueOnError)
 		fs.SetOutput(errOut)
-		cfgPath := fs.String("config", config.DefaultConfigPath, "path to global config.json")
 		pos, parseErr := parseFlagsWithPositional(fs, args[1:])
 		if parseErr != nil {
 			return fmt.Errorf("parse config show flags: %w", parseErr)
@@ -317,7 +315,7 @@ func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer) err
 		if len(pos) != 1 {
 			return errors.New("config show requires exactly one <stack> argument")
 		}
-		bundle, err := validator.LoadBundle(ctx, *cfgPath)
+		bundle, err := loadBundle(ctx)
 		if err != nil {
 			return fmt.Errorf("load configuration: %w", err)
 		}

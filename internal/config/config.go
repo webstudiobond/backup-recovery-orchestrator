@@ -3,9 +3,7 @@ package config
 
 // Default configuration paths and fallback limits applied when optional fields are omitted.
 const (
-	DefaultConfigPath               = "/etc/bro/config.json"
 	DefaultBackupRoot               = "/backups"
-	DefaultLockFile                 = "/run/lock/bro.lock"
 	DefaultZstdLevel                = 6
 	DefaultMinFreeGB                = 3
 	DefaultMaxArchiveGB             = 100
@@ -44,9 +42,6 @@ const (
 type GlobalConfig struct {
 	BackupRoot        string              `json:"backup_root"`
 	RestoreWorkDir    string              `json:"restore_work_dir,omitempty"`
-	LockFile          string              `json:"lock_file"`
-	ProfilesDir       string              `json:"profiles_dir"`
-	ConfDir           string              `json:"conf_dir"`
 	Timezone          string              `json:"timezone"`
 	ReverseProxyStack string              `json:"reverse_proxy_stack,omitempty"`
 	LVM               LVMConfig           `json:"lvm"`
@@ -268,9 +263,8 @@ type StackConfig struct {
 
 // Bundle holds the resolved global configuration and all enabled or configured stack definitions.
 type Bundle struct {
-	ConfigDir string
-	Stacks    []StackConfig
-	Global    GlobalConfig
+	Stacks []StackConfig
+	Global GlobalConfig
 }
 
 // StackByName finds a resolved stack definition by its configured name.

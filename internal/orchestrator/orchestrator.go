@@ -34,7 +34,8 @@ type Orchestrator struct {
 	SysUser    *sysuser.Manager
 	DAC        *dac.Applier
 	Now        func() time.Time
-	SystemdDir string
+	configDir  string
+	systemdDir string
 }
 
 func defaultOrchestratorNow() time.Time {

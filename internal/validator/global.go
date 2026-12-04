@@ -18,9 +18,6 @@ func validateGlobalConfig(cfg *config.GlobalConfig) (map[string]struct{}, error)
 	if cfg.RestoreWorkDir != "" && (!filepath.IsAbs(cfg.RestoreWorkDir) || filepath.Clean(cfg.RestoreWorkDir) == string(filepath.Separator)) {
 		return nil, fmt.Errorf("restore_work_dir %q must be an absolute non-root path", cfg.RestoreWorkDir)
 	}
-	if !filepath.IsAbs(cfg.LockFile) {
-		return nil, fmt.Errorf("lock_file %q must be an absolute path", cfg.LockFile)
-	}
 	if cfg.MaxArchiveGB == 0 {
 		return nil, errors.New("max_archive_gb must be greater than zero")
 	}

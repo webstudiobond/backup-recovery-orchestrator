@@ -12,6 +12,11 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/reverseproxy"
 )
 
+var (
+	configLoadGlobal = config.LoadGlobal
+	configLoadBundle = config.LoadBundle
+)
+
 // Bundle holds a semantically validated configuration bundle so callers cannot execute unvalidated state.
 type Bundle struct {
 	cfg config.Bundle
@@ -27,19 +32,19 @@ func (b *Bundle) Config() *config.Bundle {
 }
 
 // LoadGlobal loads and validates only the global orchestrator configuration without resolving stacks.
-func LoadGlobal(ctx context.Context, configPath string) (config.GlobalConfig, error) {
-	global, _, err := loadAndValidateGlobal(ctx, configPath)
+func LoadGlobal(ctx context.Context) (config.GlobalConfig, error) {
+	global, _, err := loadAndValidateGlobal(ctx)
 	return global, err
 }
 
 // LoadBundle loads global, profile, and stack configurations and validates every semantic and cross-stack rule.
-func LoadBundle(ctx context.Context, configPath string) (*Bundle, error) {
-	global, knownDests, err := loadAndValidateGlobal(ctx, configPath)
+func LoadBundle(ctx context.Context) (*Bundle, error) {
+	global, knownDests, err := loadAndValidateGlobal(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	rawBundle, loadErr := config.LoadBundle(ctx, configPath, &global)
+	rawBundle, loadErr := configLoadBundle(ctx, &global)
 	if loadErr != nil {
 		return nil, fmt.Errorf("load bundle: %w", loadErr)
 	}
@@ -70,16 +75,15 @@ func ValidateBundle(bundle *config.Bundle) (*Bundle, error) {
 	return &Bundle{cfg: cloned}, nil
 }
 
-func loadAndValidateGlobal(ctx context.Context, configPath string) (config.GlobalConfig, map[string]struct{}, error) {
-	global, err := config.LoadGlobal(ctx, configPath)
+func loadAndValidateGlobal(ctx context.Context) (config.GlobalConfig, map[string]struct{}, error) {
+	global, err := configLoadGlobal(ctx)
 	if err != nil {
 		return config.GlobalConfig{}, nil, fmt.Errorf("load global config: %w", err)
 	}
 
-	cleanConfigPath := filepath.Clean(configPath)
 	knownDests, valErr := validateGlobalConfig(&global)
 	if valErr != nil {
-		return config.GlobalConfig{}, nil, fmt.Errorf("invalid global config %q: %w", cleanConfigPath, valErr)
+		return config.GlobalConfig{}, nil, fmt.Errorf("invalid global config: %w", valErr)
 	}
 
 	return global, knownDests, nil
@@ -110,12 +114,8 @@ func validateHostFilesAgainstGlobalPaths(bundle *config.Bundle) error {
 		label string
 		path  string
 	}{
-		{label: "config_dir", path: bundle.ConfigDir},
-		{label: "conf_dir", path: bundle.Global.ConfDir},
-		{label: "profiles_dir", path: bundle.Global.ProfilesDir},
 		{label: "backup_root", path: bundle.Global.BackupRoot},
 		{label: "restore_work_dir", path: bundle.Global.RestoreWorkDir},
-		{label: "lock_file", path: bundle.Global.LockFile},
 	}
 
 	for sIdx := range bundle.Stacks {

@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	defaultConfigDir     = "/etc/bro"
 	defaultSystemdDir    = "/etc/systemd/system"
 	selfBackupLocalKeep  = 3
 	selfBackupRemoteKeep = 7
@@ -143,12 +144,12 @@ func (o *Orchestrator) buildSelfBackupContainer(
 }
 
 func (o *Orchestrator) collectSelfBackupItems(bundle *config.Bundle) ([]config.HostFileConfig, error) {
-	cfgDir := strings.TrimSpace(bundle.ConfigDir)
+	cfgDir := strings.TrimSpace(o.configDir)
 	if cfgDir == "" {
-		cfgDir = filepath.Dir(config.DefaultConfigPath)
+		cfgDir = defaultConfigDir
 	}
 
-	systemdDir := strings.TrimSpace(o.SystemdDir)
+	systemdDir := strings.TrimSpace(o.systemdDir)
 	if systemdDir == "" {
 		systemdDir = defaultSystemdDir
 	}

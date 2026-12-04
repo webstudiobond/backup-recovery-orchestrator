@@ -50,7 +50,7 @@ func TestSelfBackupAndRestoreRejection(t *testing.T) {
 		t.Fatalf("SelfBackup dry-run failed: %v", err)
 	}
 	dryOut := dryBuf.String()
-	assertContainsAll(t, dryOut, []string{config.ReservedSelfBackupName, archive.SelfBackupKind, bundle.ConfigDir, "bro.service", "bro.timer", "mnt-cloud.mount", "mnt-cloud.automount"})
+	assertContainsAll(t, dryOut, []string{config.ReservedSelfBackupName, archive.SelfBackupKind, orch.configDir, "bro.service", "bro.timer", "mnt-cloud.mount", "mnt-cloud.automount"})
 	for _, excluded := range []string{"unrelated.service", "bro-link.service"} {
 		if strings.Contains(dryOut, excluded) {
 			t.Fatalf("expected %q excluded from selfbackup, got:\n%s", excluded, dryOut)
@@ -129,8 +129,8 @@ func TestCollectSelfBackupItems(t *testing.T) {
 	orch := newTestOrchestrator(&fakeOrchRunner{}, pPath, gPath, nil)
 	bundle := buildTestBundle(t, root, "app-self-items")
 
-	orch.SystemdDir = filepath.Join(root, "file_as_systemd")
-	if err := os.WriteFile(orch.SystemdDir, []byte("x"), 0o600); err != nil {
+	orch.systemdDir = filepath.Join(root, "file_as_systemd")
+	if err := os.WriteFile(orch.systemdDir, []byte("x"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	if _, err := orch.collectSelfBackupItems(&bundle); err == nil || !strings.Contains(err.Error(), "read systemd unit directory") {
@@ -151,8 +151,8 @@ func TestCollectSelfBackupItems(t *testing.T) {
 		t.Fatalf("mkdir bro-sub.d: %v", err)
 	}
 
-	orch.SystemdDir = sysDir
-	bundle.ConfigDir = ""
+	orch.systemdDir = sysDir
+	orch.configDir = ""
 	bundle.Global.Destinations = []config.DestinationConfig{
 		{SystemdUnit: ""},
 		{SystemdUnit: "mnt-target.automount"},
@@ -167,7 +167,7 @@ func TestCollectSelfBackupItems(t *testing.T) {
 		t.Fatal("expected non-empty items")
 	}
 
-	orch.SystemdDir = ""
+	orch.systemdDir = ""
 	emptySysItems, errEmpty := orch.collectSelfBackupItems(&bundle)
 	if errEmpty != nil {
 		t.Fatalf("expected success for empty systemdDir, got %v", errEmpty)
@@ -257,14 +257,14 @@ func TestSelfBackupValidation(t *testing.T) {
 		t.Fatalf("expected nil bundle error, got %v", err)
 	}
 
-	orch.SystemdDir = filepath.Join(root, "file_sys")
-	if err := os.WriteFile(orch.SystemdDir, []byte("x"), 0o600); err != nil {
+	orch.systemdDir = filepath.Join(root, "file_sys")
+	if err := os.WriteFile(orch.systemdDir, []byte("x"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	if err := orch.SelfBackup(ctx, validated, nil); err == nil || !strings.Contains(err.Error(), "read systemd unit directory") {
 		t.Fatalf("expected collect items error, got %v", err)
 	}
-	orch.SystemdDir = ""
+	orch.systemdDir = ""
 
 	orch.LVM.AvailBytesFn = func(_ string) (uint64, error) {
 		return 0, errors.New("simulated space check failure")

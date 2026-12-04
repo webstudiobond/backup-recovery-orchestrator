@@ -15,6 +15,15 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/identifier"
 )
 
+const (
+	defaultConfigDir = "/etc/bro"
+	configFileName   = "config.json"
+	profilesDirName  = "profiles"
+	confDirName      = "conf.d"
+)
+
+var configDir = defaultConfigDir
+
 type globalConfigJSON struct {
 	ZstdLevel         *int                `json:"zstd_level"`
 	MinFreeGB         *uint64             `json:"min_free_gb"`
@@ -23,27 +32,32 @@ type globalConfigJSON struct {
 	Retention         *RetentionOverride  `json:"retention"`
 	BackupRoot        string              `json:"backup_root"`
 	RestoreWorkDir    string              `json:"restore_work_dir"`
-	LockFile          string              `json:"lock_file"`
-	ProfilesDir       string              `json:"profiles_dir"`
-	ConfDir           string              `json:"conf_dir"`
 	Timezone          string              `json:"timezone"`
 	ReverseProxyStack string              `json:"reverse_proxy_stack"`
 	LVM               LVMConfig           `json:"lvm"`
 	Destinations      []DestinationConfig `json:"destinations"`
 }
 
-// LoadGlobal reads only the global orchestrator configuration, applying defaults and path cleaning.
-func LoadGlobal(ctx context.Context, configPath string) (GlobalConfig, error) {
+// LoadGlobal reads only the global orchestrator configuration from /etc/bro, applying defaults and path cleaning.
+func LoadGlobal(ctx context.Context) (GlobalConfig, error) {
+	return loadGlobalFromDir(ctx, configDir)
+}
+
+func loadGlobalFromDir(ctx context.Context, baseDir string) (GlobalConfig, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return GlobalConfig{}, fmt.Errorf("context canceled before loading config: %w", ctxErr)
 	}
 
-	cleanConfigPath := filepath.Clean(configPath)
-	return loadGlobalConfig(cleanConfigPath)
+	cleanPath := filepath.Join(filepath.Clean(baseDir), configFileName)
+	return loadGlobalConfig(cleanPath)
 }
 
-// LoadBundle resolves profile inheritance for every conf.d file using an already loaded global configuration.
-func LoadBundle(ctx context.Context, configPath string, global *GlobalConfig) (Bundle, error) {
+// LoadBundle resolves profile inheritance for every /etc/bro/conf.d file using an already loaded global configuration.
+func LoadBundle(ctx context.Context, global *GlobalConfig) (Bundle, error) {
+	return loadBundleFromDir(ctx, configDir, global)
+}
+
+func loadBundleFromDir(ctx context.Context, baseDir string, global *GlobalConfig) (Bundle, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return Bundle{}, fmt.Errorf("context canceled before loading bundle: %w", ctxErr)
 	}
@@ -51,31 +65,21 @@ func LoadBundle(ctx context.Context, configPath string, global *GlobalConfig) (B
 		return Bundle{}, errors.New("global config must not be nil")
 	}
 
-	profiles, profErr := loadProfiles(global.ProfilesDir)
+	cleanBase := filepath.Clean(baseDir)
+	profiles, profErr := loadProfiles(filepath.Join(cleanBase, profilesDirName))
 	if profErr != nil {
 		return Bundle{}, profErr
 	}
 
-	stacks, stackErr := loadStacks(global, profiles)
+	stacks, stackErr := loadStacks(filepath.Join(cleanBase, confDirName), global, profiles)
 	if stackErr != nil {
 		return Bundle{}, stackErr
 	}
 
 	return Bundle{
-		ConfigDir: resolveConfigDir(filepath.Clean(configPath)),
-		Global:    *global,
-		Stacks:    stacks,
+		Global: *global,
+		Stacks: stacks,
 	}, nil
-}
-
-var filepathAbs = filepath.Abs
-
-func resolveConfigDir(cleanConfigPath string) string {
-	absPath, err := filepathAbs(cleanConfigPath)
-	if err != nil {
-		return filepath.Dir(cleanConfigPath)
-	}
-	return filepath.Dir(absPath)
 }
 
 func loadGlobalConfig(path string) (GlobalConfig, error) {
@@ -84,21 +88,6 @@ func loadGlobalConfig(path string) (GlobalConfig, error) {
 		return GlobalConfig{}, fmt.Errorf("load global config %q: %w", path, err)
 	}
 
-	configDir := resolveConfigDir(path)
-	resolveDir := func(field, fallback string) string {
-		trimmed := strings.TrimSpace(field)
-		if trimmed == "" {
-			trimmed = fallback
-		}
-		if filepath.IsAbs(trimmed) {
-			return filepath.Clean(trimmed)
-		}
-		return filepath.Clean(filepath.Join(configDir, trimmed))
-	}
-
-	profilesDir := resolveDir(raw.ProfilesDir, "profiles")
-	confDir := resolveDir(raw.ConfDir, "conf.d")
-
 	backupRoot := strings.TrimSpace(raw.BackupRoot)
 	if backupRoot == "" {
 		backupRoot = DefaultBackupRoot
@@ -106,10 +95,6 @@ func loadGlobalConfig(path string) (GlobalConfig, error) {
 	restoreWorkDir := strings.TrimSpace(raw.RestoreWorkDir)
 	if restoreWorkDir != "" {
 		restoreWorkDir = filepath.Clean(restoreWorkDir)
-	}
-	lockFile := strings.TrimSpace(raw.LockFile)
-	if lockFile == "" {
-		lockFile = DefaultLockFile
 	}
 
 	tz := strings.TrimSpace(raw.Timezone)
@@ -146,9 +131,6 @@ func loadGlobalConfig(path string) (GlobalConfig, error) {
 	return GlobalConfig{
 		BackupRoot:        filepath.Clean(backupRoot),
 		RestoreWorkDir:    restoreWorkDir,
-		LockFile:          filepath.Clean(lockFile),
-		ProfilesDir:       profilesDir,
-		ConfDir:           confDir,
 		Timezone:          tz,
 		ReverseProxyStack: strings.TrimSpace(raw.ReverseProxyStack),
 		LVM:               raw.LVM,
@@ -206,13 +188,13 @@ func loadProfiles(dir string) (map[string]StackLayer, error) {
 	return profiles, nil
 }
 
-func loadStacks(global *GlobalConfig, profiles map[string]StackLayer) ([]StackConfig, error) {
-	entries, err := os.ReadDir(global.ConfDir)
+func loadStacks(confDir string, global *GlobalConfig, profiles map[string]StackLayer) ([]StackConfig, error) {
+	entries, err := os.ReadDir(confDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("conf_dir %q does not exist", global.ConfDir)
+			return nil, fmt.Errorf("conf_dir %q does not exist", confDir)
 		}
-		return nil, fmt.Errorf("read conf_dir %q: %w", global.ConfDir, err)
+		return nil, fmt.Errorf("read conf_dir %q: %w", confDir, err)
 	}
 
 	seenNames := make(map[string]struct{})
@@ -227,7 +209,7 @@ func loadStacks(global *GlobalConfig, profiles map[string]StackLayer) ([]StackCo
 			return nil, fmt.Errorf("validate stack filename %q: %w", entry.Name(), err)
 		}
 
-		filePath := filepath.Join(global.ConfDir, entry.Name())
+		filePath := filepath.Join(confDir, entry.Name())
 		var rawLayer StackLayer
 		if err := decodeStrictJSONFile(filePath, &rawLayer); err != nil {
 			return nil, fmt.Errorf("stack config %q: %w", entry.Name(), err)

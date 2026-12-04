@@ -14,7 +14,6 @@ func TestBundleCloneNilAndZero(t *testing.T) {
 	}
 
 	empty := Bundle{
-		ConfigDir: "/etc/bro",
 		Global: GlobalConfig{
 			BackupRoot: "/backups",
 		},
@@ -65,7 +64,6 @@ func TestBundleCloneDeepIsolation(t *testing.T) {
 func buildPopulatedCloneTestBundle() Bundle {
 	destCount := 5
 	return Bundle{
-		ConfigDir: "/etc/bro",
 		Global: GlobalConfig{
 			BackupRoot:        "/backups",
 			ReverseProxyStack: "edge-proxy",
@@ -143,7 +141,6 @@ func buildPopulatedCloneTestBundle() Bundle {
 }
 
 func mutateClonedBundle(cloned *Bundle) {
-	cloned.ConfigDir = "/mutated/dir"
 	cloned.Global.BackupRoot = "/mutated/backups"
 	cloned.Global.Retention.RemoteOverrides["clone-dest-a"] = 999
 	*cloned.Global.Destinations[0].RemoteCount = 777

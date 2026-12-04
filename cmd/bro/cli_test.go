@@ -6,13 +6,12 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
-func mockLockAcquireReleaseErr(_ context.Context, _ string) (lockHandle, error) {
+func mockLockAcquireReleaseErr(_ context.Context) (lockHandle, error) {
 	return fakeLockHandle{releaseErr: errors.New("release failed")}, nil
 }
 
@@ -229,13 +228,15 @@ func TestParseFlagsWithPositional(t *testing.T) {
 }
 
 func TestWithExclusiveLock(t *testing.T) {
-	t.Run("default acquire executes fn and releases lock", func(t *testing.T) {
-		lockDir := t.TempDir()
-		lockPath := filepath.Join(lockDir, "test.lock")
+	t.Run("mock acquire executes fn and releases lock", func(t *testing.T) {
+		orig := lockAcquireRaw
+		lockAcquireRaw = mockRawLockAcquireOK
+		t.Cleanup(func() { lockAcquireRaw = orig })
+
 		var errBuf bytes.Buffer
 		executed := false
 
-		err := withExclusiveLock(context.Background(), lockPath, &errBuf, func() error {
+		err := withExclusiveLock(context.Background(), &errBuf, func() error {
 			executed = true
 			return nil
 		})
@@ -250,13 +251,15 @@ func TestWithExclusiveLock(t *testing.T) {
 		}
 	})
 
-	t.Run("default acquire returns fn error", func(t *testing.T) {
-		lockDir := t.TempDir()
-		lockPath := filepath.Join(lockDir, "test.lock")
+	t.Run("mock acquire returns fn error", func(t *testing.T) {
+		orig := lockAcquire
+		lockAcquire = mockLockAcquireOK
+		t.Cleanup(func() { lockAcquire = orig })
+
 		var errBuf bytes.Buffer
 		fnErr := errors.New("fn failed")
 
-		err := withExclusiveLock(context.Background(), lockPath, &errBuf, func() error {
+		err := withExclusiveLock(context.Background(), &errBuf, func() error {
 			return fnErr
 		})
 		if !errors.Is(err, fnErr) {
@@ -267,11 +270,9 @@ func TestWithExclusiveLock(t *testing.T) {
 	t.Run("default acquire fails on canceled context", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		lockDir := t.TempDir()
-		lockPath := filepath.Join(lockDir, "test.lock")
 		var errBuf bytes.Buffer
 
-		err := withExclusiveLock(ctx, lockPath, &errBuf, func() error {
+		err := withExclusiveLock(ctx, &errBuf, func() error {
 			return nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "acquire lock") {
@@ -285,7 +286,7 @@ func TestWithExclusiveLock(t *testing.T) {
 		t.Cleanup(func() { lockAcquire = orig })
 
 		var errBuf bytes.Buffer
-		err := withExclusiveLock(context.Background(), "mock.lock", &errBuf, func() error {
+		err := withExclusiveLock(context.Background(), &errBuf, func() error {
 			return nil
 		})
 		if err != nil {

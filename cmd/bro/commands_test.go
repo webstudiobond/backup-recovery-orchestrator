@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,29 +16,33 @@ import (
 )
 
 type commandTestCase struct {
-	name      string
-	wantOut   string
-	wantErr   string
-	customCfg string
-	args      []string
-	allFlag   bool
-	withCfg   bool
-	dryRun    bool
+	setup   func()
+	name    string
+	wantOut string
+	wantErr string
+	args    []string
+	allFlag bool
+	dryRun  bool
 }
 
-func runSubcommandSuite(ctx context.Context, t *testing.T, subcmd, cfgPath string, cases []commandTestCase) {
+func runSubcommandSuite(ctx context.Context, t *testing.T, subcmd string, cases []commandTestCase) {
 	t.Helper()
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			origLoadBundle := loadBundle
+			origOrch := newOrchestrator
+			t.Cleanup(func() {
+				loadBundle = origLoadBundle
+				newOrchestrator = origOrch
+			})
+			if tc.setup != nil {
+				tc.setup()
+			}
+
 			args := []string{subcmd}
 			if tc.allFlag {
 				args = append(args, "--all")
-			}
-			if tc.customCfg != "" {
-				args = append(args, "--config", tc.customCfg)
-			} else if tc.withCfg {
-				args = append(args, "--config", cfgPath)
 			}
 			args = append(args, tc.args...)
 			if tc.dryRun {
@@ -63,19 +68,24 @@ func runSubcommandSuite(ctx context.Context, t *testing.T, subcmd, cfgPath strin
 	}
 }
 
-func runConfigSuite(ctx context.Context, t *testing.T, action, cfgPath string, cases []commandTestCase) {
+func runConfigSuite(ctx context.Context, t *testing.T, action string, cases []commandTestCase) {
 	t.Helper()
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			origLoadBundle := loadBundle
+			origOrch := newOrchestrator
+			t.Cleanup(func() {
+				loadBundle = origLoadBundle
+				newOrchestrator = origOrch
+			})
+			if tc.setup != nil {
+				tc.setup()
+			}
+
 			args := []string{"config"}
 			if action != "" {
 				args = append(args, action)
-			}
-			if tc.customCfg != "" {
-				args = append(args, "--config", tc.customCfg)
-			} else if tc.withCfg {
-				args = append(args, "--config", cfgPath)
 			}
 			args = append(args, tc.args...)
 
@@ -121,7 +131,7 @@ func TestGeneralCLICommands(t *testing.T) {
 		{
 			name:    "help long flag",
 			args:    []string{"--help"},
-			wantOut: "backup      [--config FILE]",
+			wantOut: "backup      [--all | STACK...]",
 		},
 		{
 			name:    "version subcommand",
@@ -172,87 +182,70 @@ func TestGeneralCLICommands(t *testing.T) {
 }
 
 func TestBackupCommand(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 
-	runSubcommandSuite(ctx, t, "backup", cfgPath, []commandTestCase{
+	runSubcommandSuite(ctx, t, "backup", []commandTestCase{
 		{
 			name:    "backup dry-run with all",
 			allFlag: true,
-			withCfg: true,
 			dryRun:  true,
 			wantOut: "stack=app-alpha",
 		},
 		{
 			name:    "backup missing all or stack name",
-			withCfg: true,
 			wantErr: "specify --all",
 		},
 		{
 			name:    "backup rejects unknown flag",
-			args:    []string{"--bad-backup-flag"},
+			args:    []string{"--config", "/etc/bro/config.json", "--all"},
 			wantErr: "parse backup flags",
 		},
 		{
 			name:    "backup rejects all with explicit stack name",
 			args:    []string{"extra-stack"},
 			allFlag: true,
-			withCfg: true,
 			wantErr: "cannot combine --all",
 		},
 		{
-			name:      "backup missing config path",
-			args:      []string{"extra-stack"},
-			customCfg: "/no-backup.json",
-			wantErr:   "no-backup.json",
+			name:    "backup load configuration failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			args:    []string{"extra-stack"},
+			wantErr: "simulated bundle load failure",
 		},
 		{
 			name:    "backup unknown stack dry-run failure",
 			args:    []string{"missing-stack"},
-			withCfg: true,
 			dryRun:  true,
 			wantErr: "execute backup",
 		},
 		{
 			name:    "backup unknown stack non-dry-run locking execution",
 			args:    []string{"absent-stack"},
-			withCfg: true,
 			wantErr: "absent-stack",
 		},
 	})
 }
 
 func TestSelfBackupCommand(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 
-	badCfgPath := filepath.Join(root, "bad_backup_root_config.json")
-	fileAsRoot := filepath.Join(root, "regular_file_root")
-	if err := os.WriteFile(fileAsRoot, []byte("x"), 0o600); err != nil {
-		t.Fatalf("write fileAsRoot: %v", err)
-	}
-	badJSON := `{"backup_root":"` + fileAsRoot + `","reverse_proxy_stack":"angie","lock_file":"` + filepath.Join(root, "bad.lock") + `","lvm":{"vg_name":"ubuntu-vg","lv_name":"lv_home","snapshot_name":"home_snap","snapshot_size":"35G","mount_point":"` + filepath.Join(root, "mnt", "snap") + `"}}`
-	if err := os.WriteFile(badCfgPath, []byte(badJSON), 0o600); err != nil {
-		t.Fatalf("write bad config: %v", err)
-	}
+	origOrch := newOrchestrator
+	newOrchestrator = (mockSelfBackupOrchFactory{}).build
+	t.Cleanup(func() { newOrchestrator = origOrch })
 
-	runSubcommandSuite(ctx, t, "selfbackup", cfgPath, []commandTestCase{
+	runSubcommandSuite(ctx, t, "selfbackup", []commandTestCase{
 		{
 			name:    "selfbackup dry-run",
-			withCfg: true,
 			dryRun:  true,
 			wantOut: "kind=self_backup",
 		},
 		{
 			name:    "selfbackup rejects positional args",
 			args:    []string{"extra"},
-			withCfg: true,
 			wantErr: "does not accept positional arguments",
 		},
 		{
@@ -261,36 +254,32 @@ func TestSelfBackupCommand(t *testing.T) {
 			wantErr: "parse selfbackup flags",
 		},
 		{
-			name:      "selfbackup missing config path",
-			customCfg: "/no-self.json",
-			wantErr:   "no-self.json",
+			name:    "selfbackup load configuration failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			wantErr: "load configuration",
 		},
 		{
 			name:    "selfbackup execution success",
 			args:    []string{"--no-sync"},
-			withCfg: true,
 			wantOut: "stack=bro-self",
 		},
 		{
-			name:      "selfbackup execution failure",
-			args:      []string{"--no-sync"},
-			customCfg: badCfgPath,
-			wantErr:   "execute selfbackup",
+			name:    "selfbackup execution failure",
+			setup:   func() { newOrchestrator = (mockSelfBackupOrchFactory{execErr: errors.New("disk full")}).build },
+			args:    []string{"--no-sync"},
+			wantErr: "execute selfbackup",
 		},
 	})
 }
 
 func TestSyncCommand(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 
-	runSubcommandSuite(ctx, t, "sync", cfgPath, []commandTestCase{
+	runSubcommandSuite(ctx, t, "sync", []commandTestCase{
 		{
 			name:    "sync missing all or stack name",
-			withCfg: true,
 			wantErr: "specify --all",
 		},
 		{
@@ -302,24 +291,21 @@ func TestSyncCommand(t *testing.T) {
 			name:    "sync rejects all with explicit stack name",
 			args:    []string{"sync-alpha"},
 			allFlag: true,
-			withCfg: true,
 			wantErr: "cannot combine --all",
 		},
 		{
-			name:      "sync missing config path",
-			args:      []string{"sync-beta"},
-			customCfg: "/no-sync.json",
-			wantErr:   "no-sync.json",
+			name:    "sync load configuration failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			args:    []string{"sync-beta"},
+			wantErr: "bundle load failure",
 		},
 		{
 			name:    "sync execution success",
 			allFlag: true,
-			withCfg: true,
 		},
 		{
 			name:    "sync missing destination failure",
 			args:    []string{"--destination", "missing-remote", "sync-delta"},
-			withCfg: true,
 			wantErr: "execute sync",
 		},
 	})
@@ -328,7 +314,7 @@ func TestSyncCommand(t *testing.T) {
 func TestRestoreCommand(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 	pPath, gPath := writeAccountFixtures(t, root)
 
 	testPasswdPath = pPath
@@ -343,10 +329,9 @@ func TestRestoreCommand(t *testing.T) {
 
 	tarPath := createTestArchive(ctx, t, root, "app-beta", "")
 
-	runSubcommandSuite(ctx, t, "restore", cfgPath, []commandTestCase{
+	runSubcommandSuite(ctx, t, "restore", []commandTestCase{
 		{
 			name:    "restore missing archive argument",
-			withCfg: true,
 			wantErr: "requires exactly one <archive.tar>",
 		},
 		{
@@ -355,28 +340,25 @@ func TestRestoreCommand(t *testing.T) {
 			wantErr: "parse restore flags",
 		},
 		{
-			name:      "restore missing config path",
-			args:      []string{"-f", tarPath},
-			customCfg: "/no-restore.json",
-			wantErr:   "no-restore.json",
+			name:    "restore load configuration failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			args:    []string{"-f", tarPath},
+			wantErr: "load configuration",
 		},
 		{
 			name:    "restore dry-run success",
 			args:    []string{"-f", tarPath},
-			withCfg: true,
 			dryRun:  true,
 			wantOut: "Dry-run restore plan",
 		},
 		{
 			name:    "restore bogus reverse-proxy mode non-dry-run",
 			args:    []string{"-f", tarPath, "--reverse-proxy=bogus"},
-			withCfg: true,
 			wantErr: "unsupported reverse-proxy restore mode",
 		},
 		{
 			name:    "restore rejects unknown reverse-proxy stream",
 			args:    []string{"-f", tarPath, "--reverse-proxy-streams=missing.inc"},
-			withCfg: true,
 			dryRun:  true,
 			wantErr: "is not present in archive manifest",
 		},
@@ -386,7 +368,7 @@ func TestRestoreCommand(t *testing.T) {
 func TestDACCommand(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 	pPath, gPath := writeAccountFixtures(t, root)
 
 	testPasswdPath = pPath
@@ -399,16 +381,14 @@ func TestDACCommand(t *testing.T) {
 		testGroupPath = ""
 	})
 
-	runSubcommandSuite(ctx, t, "dac", cfgPath, []commandTestCase{
+	runSubcommandSuite(ctx, t, "dac", []commandTestCase{
 		{
 			name:    "dac missing stack argument",
-			withCfg: true,
 			wantErr: "dac requires exactly one <stack> argument",
 		},
 		{
 			name:    "dac rejects multiple stack arguments",
 			args:    []string{"stack-one", "stack-two"},
-			withCfg: true,
 			wantErr: "dac requires exactly one <stack> argument",
 		},
 		{
@@ -417,28 +397,25 @@ func TestDACCommand(t *testing.T) {
 			wantErr: "parse dac flags",
 		},
 		{
-			name:      "dac missing config path",
-			args:      []string{"dac-dummy"},
-			customCfg: "/no-dac.json",
-			wantErr:   "no-dac.json",
+			name:    "dac load configuration failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			args:    []string{"dac-dummy"},
+			wantErr: "bundle load failure",
 		},
 		{
 			name:    "dac unknown stack in config",
 			args:    []string{"nonexistent"},
-			withCfg: true,
 			dryRun:  true,
 			wantErr: "not found in configuration",
 		},
 		{
 			name:    "dac host user check failure",
 			args:    []string{"app-alpha"},
-			withCfg: true,
 			wantErr: "user check failed",
 		},
 		{
 			name:    "dac dry-run success",
-			args:    []string{"app-beta"},
-			withCfg: true,
+			args:    []string{"app-gamma"},
 			dryRun:  true,
 			wantOut: "Dry-run DAC plan",
 		},
@@ -446,16 +423,14 @@ func TestDACCommand(t *testing.T) {
 }
 
 func TestVerifyCommand(t *testing.T) {
-	origDefaultVerifyCfg := defaultVerifyConfigPath
-	t.Cleanup(func() {
-		defaultVerifyConfigPath = origDefaultVerifyCfg
-	})
-
 	ctx := context.Background()
 	root := t.TempDir()
-	defaultVerifyConfigPath = filepath.Join(root, "absent-default.json")
-	cfgPath := writeFixtureConfig(t, root)
-	tarPath := createTestArchive(ctx, t, root, "app-beta", "")
+	validated := setupCLIFixture(t, root)
+	origLoadGlobal := loadGlobal
+	loadGlobal = mockLoadGlobalNotExist
+	t.Cleanup(func() { loadGlobal = origLoadGlobal })
+
+	tarPath := createTestArchive(ctx, t, root, "verify-app", "")
 	selfTarPath := createTestArchive(ctx, t, root, "self_backup", archive.SelfBackupKind)
 	poisonedTar := createPoisonedInnerArchive(ctx, t, root)
 
@@ -470,9 +445,9 @@ func TestVerifyCommand(t *testing.T) {
 			wantErr: "parse verify flags",
 		},
 		{
-			name:    "verify invalid config path",
-			args:    []string{"-config", filepath.Join(root, "missing.json"), tarPath},
-			wantErr: "load configuration",
+			name:    "verify rejects removed config flag",
+			args:    []string{"--config", "/etc/bro/config.json", tarPath},
+			wantErr: "parse verify flags",
 		},
 		{
 			name:    "verify nonexistent archive",
@@ -490,11 +465,6 @@ func TestVerifyCommand(t *testing.T) {
 			wantOut: "verified archive",
 		},
 		{
-			name:    "verify valid archive with config flag",
-			args:    []string{"--config=" + cfgPath, "-f", tarPath},
-			wantOut: "verified archive",
-		},
-		{
 			name:    "verify valid archive flag",
 			args:    []string{"-f", tarPath},
 			wantOut: "reverse_proxy_streams=[]",
@@ -506,73 +476,36 @@ func TestVerifyCommand(t *testing.T) {
 		},
 	}
 
-	runSubcommandSuite(ctx, t, "verify", "", cases)
+	runSubcommandSuite(ctx, t, "verify", cases)
 
-	origOsStat := osStat
-	t.Cleanup(func() { osStat = origOsStat })
-
-	badDefaultCfg := filepath.Join(root, "bad-default.json")
-	if err := os.WriteFile(badDefaultCfg, []byte("{invalid"), 0o600); err != nil {
-		t.Fatalf("write bad default config: %v", err)
-	}
-	standaloneCfg := filepath.Join(root, "standalone-default.json")
-	standaloneJSON := `{
-  "backup_root": "` + filepath.Join(root, "backups") + `",
-  "conf_dir": "` + filepath.Join(root, "absent-conf.d") + `",
-  "max_archive_gb": 250,
-  "lvm": {
-    "vg_name": "ubuntu-vg",
-    "lv_name": "lv_home",
-    "snapshot_name": "home_snap",
-    "snapshot_size": "35G",
-    "mount_point": "` + filepath.Join(root, "mnt", "snap") + `"
-  }
-}`
-	if err := os.WriteFile(standaloneCfg, []byte(standaloneJSON), 0o600); err != nil {
-		t.Fatalf("write standalone config: %v", err)
-	}
+	standaloneGlobal := validated.Config().Global
+	standaloneGlobal.MaxArchiveGB = 250
 
 	defaultCases := []struct {
-		setup   func()
+		loader  func(context.Context) (config.GlobalConfig, error)
 		wantErr string
 		args    []string
 	}{
 		{
-			setup: func() {
-				defaultVerifyConfigPath = cfgPath
-			},
-			args: []string{tarPath},
+			loader: (&mockGlobalLoader{global: validated.Config().Global}).load,
+			args:   []string{tarPath},
 		},
 		{
-			setup: func() {
-				defaultVerifyConfigPath = standaloneCfg
-			},
-			args: []string{tarPath},
+			loader: (&mockGlobalLoader{global: standaloneGlobal}).load,
+			args:   []string{tarPath},
 		},
 		{
-			setup: func() {
-				defaultVerifyConfigPath = badDefaultCfg
-			},
+			loader: mockLoadGlobalNotExist,
+			args:   []string{tarPath},
+		},
+		{
+			loader:  mockLoadGlobalPermErr,
 			args:    []string{tarPath},
-			wantErr: "load configuration",
-		},
-		{
-			setup: func() {
-				osStat = func(string) (os.FileInfo, error) { return nil, os.ErrPermission }
-			},
-			args:    []string{tarPath},
-			wantErr: "stat default configuration",
-		},
-		{
-			setup: func() {
-				defaultVerifyConfigPath = filepath.Join(root, "absent-default.json")
-			},
-			args: []string{"--config=" + standaloneCfg, tarPath},
+			wantErr: "permission denied",
 		},
 	}
 	for _, tc := range defaultCases {
-		osStat = origOsStat
-		tc.setup()
+		loadGlobal = tc.loader
 		var outBuf, errBuf strings.Builder
 		err := run(ctx, append([]string{"verify"}, tc.args...), &outBuf, &errBuf, fakeCLIRunner{})
 		if tc.wantErr == "" && err != nil {
@@ -585,13 +518,11 @@ func TestVerifyCommand(t *testing.T) {
 }
 
 func TestConfigCommand(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 
-	runConfigSuite(ctx, t, "", cfgPath, []commandTestCase{
+	runConfigSuite(ctx, t, "", []commandTestCase{
 		{
 			name:    "config missing subcommand",
 			wantErr: "config subcommand requires 'validate' or 'show'",
@@ -603,10 +534,9 @@ func TestConfigCommand(t *testing.T) {
 		},
 	})
 
-	runConfigSuite(ctx, t, "validate", cfgPath, []commandTestCase{
+	runConfigSuite(ctx, t, "validate", []commandTestCase{
 		{
 			name:    "config validate success",
-			withCfg: true,
 			wantOut: "configuration valid:",
 		},
 		{
@@ -615,18 +545,22 @@ func TestConfigCommand(t *testing.T) {
 			wantErr: "parse config validate flags",
 		},
 		{
-			name:      "config validate missing config",
-			customCfg: "/no-validate.json",
-			wantErr:   "config validation failed",
+			name:    "config validate rejects positional arguments",
+			args:    []string{"extra"},
+			wantErr: "does not accept positional arguments",
+		},
+		{
+			name:    "config validate failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			wantErr: "config validation failed",
 		},
 	})
 
-	runConfigSuite(ctx, t, "show", cfgPath, []commandTestCase{
+	runConfigSuite(ctx, t, "show", []commandTestCase{
 		{
 			name:    "config show success",
-			args:    []string{"app-alpha"},
-			withCfg: true,
-			wantOut: `"name": "app-alpha"`,
+			args:    []string{"app-delta"},
+			wantOut: `"name": "app-delta"`,
 		},
 		{
 			name:    "config show rejects unknown flag",
@@ -635,19 +569,17 @@ func TestConfigCommand(t *testing.T) {
 		},
 		{
 			name:    "config show requires stack argument",
-			withCfg: true,
 			wantErr: "config show requires exactly one <stack> argument",
 		},
 		{
-			name:      "config show missing config",
-			args:      []string{"cfg-dummy"},
-			customCfg: "/no-show.json",
-			wantErr:   "no-show.json",
+			name:    "config show load failure",
+			setup:   func() { loadBundle = mockLoadBundleFail },
+			args:    []string{"cfg-dummy"},
+			wantErr: "simulated bundle",
 		},
 		{
 			name:    "config show unknown stack",
 			args:    []string{"unknown-stack"},
-			withCfg: true,
 			wantErr: "stack \"unknown-stack\" not found",
 		},
 	})
@@ -659,9 +591,9 @@ func TestConfigShowMarshalError(t *testing.T) {
 	t.Cleanup(func() { jsonMarshalIndent = orig })
 
 	root := t.TempDir()
-	cfgPath := writeFixtureConfig(t, root)
+	setupCLIFixture(t, root)
 	var outBuf, errBuf bytes.Buffer
-	err := run(context.Background(), []string{"config", "show", "--config", cfgPath, "app-beta"}, &outBuf, &errBuf, fakeCLIRunner{})
+	err := run(context.Background(), []string{"config", "show", "app-epsilon"}, &outBuf, &errBuf, fakeCLIRunner{})
 	if err == nil || !strings.Contains(err.Error(), "marshal resolved config") {
 		t.Fatalf("expected marshal error, got %v", err)
 	}

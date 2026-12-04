@@ -49,8 +49,10 @@ type lockHandle interface {
 	Release() error
 }
 
-func defaultLockAcquire(ctx context.Context, path string) (lockHandle, error) {
-	held, err := lock.Acquire(ctx, path)
+var lockAcquireRaw = lock.Acquire
+
+func defaultLockAcquire(ctx context.Context) (lockHandle, error) {
+	held, err := lockAcquireRaw(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire lock: %w", err)
 	}
@@ -59,8 +61,8 @@ func defaultLockAcquire(ctx context.Context, path string) (lockHandle, error) {
 
 var lockAcquire = defaultLockAcquire
 
-func withExclusiveLock(ctx context.Context, lockPath string, errOut io.Writer, fn func() error) error {
-	held, err := lockAcquire(ctx, lockPath)
+func withExclusiveLock(ctx context.Context, errOut io.Writer, fn func() error) error {
+	held, err := lockAcquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -132,14 +134,14 @@ func printUsage(w io.Writer) {
 	writeFormatted(w, `Usage: bro <subcommand> [options]
 
 Subcommands:
-  backup      [--config FILE] [--all | STACK...] [--no-sync] [--dry-run]
-  selfbackup  [--config FILE] [--no-sync] [--dry-run]
-  sync        [--config FILE] [--all | STACK...] [--destination NAME]
-  restore     [--config FILE] [--dry-run] [--reverse-proxy=none|all] [--reverse-proxy-domains=...] [--reverse-proxy-streams=...] [--reverse-proxy-certs=...] [--host-files=none|all] [--skip-steps=...] [--only-steps=...] [-f FILE | <archive.tar>]
-  dac         [--config FILE] [--dry-run] <stack>
-  verify      [--config FILE] [-f FILE | <archive.tar>]
-  config      validate [--config FILE]
-  config      show [--config FILE] <stack>
+  backup      [--all | STACK...] [--no-sync] [--dry-run]
+  selfbackup  [--no-sync] [--dry-run]
+  sync        [--all | STACK...] [--destination NAME]
+  restore     [--dry-run] [--reverse-proxy=none|all] [--reverse-proxy-domains=...] [--reverse-proxy-streams=...] [--reverse-proxy-certs=...] [--host-files=none|all] [--skip-steps=...] [--only-steps=...] [-f FILE | <archive.tar>]
+  dac         [--dry-run] <stack>
+  verify      [-f FILE | <archive.tar>]
+  config      validate
+  config      show <stack>
   version
 `)
 }

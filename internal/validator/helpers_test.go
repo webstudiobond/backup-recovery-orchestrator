@@ -1,27 +1,15 @@
 package validator
 
 import (
-	"os"
-	"path/filepath"
-	"testing"
+	"context"
+	"errors"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 )
 
-func writeValidatorTestFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		t.Fatalf("mkdir %q: %v", filepath.Dir(path), err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %q: %v", path, err)
-	}
-}
-
 func validTestGlobalConfig() config.GlobalConfig {
 	return config.GlobalConfig{
 		BackupRoot:        "/var/backups",
-		LockFile:          "/var/run/bro.lock",
 		MaxArchiveGB:      config.DefaultMaxArchiveGB,
 		MaxUncompressedGB: config.DefaultMaxUncompressedGB,
 		ZstdLevel:         3,
@@ -60,4 +48,65 @@ func validTestStackConfig() config.StackConfig {
 		},
 		Destinations: []string{"main_target"},
 	}
+}
+
+func mockValidLoadGlobal(_ context.Context) (config.GlobalConfig, error) {
+	global := validTestGlobalConfig()
+	global.MaxArchiveGB = 300
+	global.MaxUncompressedGB = 300
+	return global, nil
+}
+
+func mockInvalidLoadGlobal(_ context.Context) (config.GlobalConfig, error) {
+	global := validTestGlobalConfig()
+	global.MaxArchiveGB = 0
+	return global, nil
+}
+
+func mockFailingLoadGlobal(_ context.Context) (config.GlobalConfig, error) {
+	return config.GlobalConfig{}, errors.New("simulated global load error")
+}
+
+func mockFailingLoadBundle(_ context.Context, _ *config.GlobalConfig) (config.Bundle, error) {
+	return config.Bundle{}, errors.New("simulated bundle load error")
+}
+
+func mockValidLoadBundle(_ context.Context, global *config.GlobalConfig) (config.Bundle, error) {
+	st := validTestStackConfig()
+	st.Destinations = nil
+	return config.Bundle{
+		Global: *global,
+		Stacks: []config.StackConfig{st},
+	}, nil
+}
+
+func mockInvalidStackLoadBundle(_ context.Context, global *config.GlobalConfig) (config.Bundle, error) {
+	st := validTestStackConfig()
+	st.Destinations = nil
+	st.ZstdLevel = 99
+	return config.Bundle{
+		Global: *global,
+		Stacks: []config.StackConfig{st},
+	}, nil
+}
+
+func mockInvalidProxyLoadBundle(_ context.Context, global *config.GlobalConfig) (config.Bundle, error) {
+	proxyGlobal := *global
+	proxyGlobal.ReverseProxyStack = "proxy-stack"
+	proxyStack := validTestStackConfig()
+	proxyStack.Name = "proxy-stack"
+	proxyStack.Destinations = nil
+	proxyStack.ReverseProxyProvider = &config.ReverseProxyProviderConfig{
+		Type:        "angie",
+		ServiceName: "edge",
+		CertsDir:    "data/certs",
+		DomainsDir:  "data/conf.d/domains",
+	}
+	proxyStack.ReverseProxy = config.StackReverseProxyConfig{
+		DomainConfs: []string{"site.example.com.conf"},
+	}
+	return config.Bundle{
+		Global: proxyGlobal,
+		Stacks: []config.StackConfig{proxyStack},
+	}, nil
 }

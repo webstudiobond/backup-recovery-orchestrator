@@ -2,7 +2,6 @@ package validator
 
 import (
 	"context"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,28 +10,23 @@ import (
 )
 
 func TestLoadGlobal(t *testing.T) {
-	t.Parallel()
+	origLoadGlobal := configLoadGlobal
+	t.Cleanup(func() { configLoadGlobal = origLoadGlobal })
 
 	ctx := context.Background()
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := LoadGlobal(canceledCtx, "/nonexistent/config.json"); err == nil {
+	if _, err := LoadGlobal(canceledCtx); err == nil {
 		t.Fatal("expected canceled context error from LoadGlobal")
 	}
 
-	dir := t.TempDir()
-	validPath := filepath.Join(dir, "valid.json")
-	writeValidatorTestFile(t, validPath, `{
-		"max_archive_gb": 300,
-		"lvm": {
-			"vg_name": "vg_dr",
-			"lv_name": "lv_dr",
-			"snapshot_name": "snap_dr",
-			"snapshot_size": "5G",
-			"mount_point": "/mnt/dr"
-		}
-	}`)
-	global, err := LoadGlobal(ctx, validPath)
+	configLoadGlobal = mockFailingLoadGlobal
+	if _, err := LoadGlobal(ctx); err == nil || !strings.Contains(err.Error(), "load global config") {
+		t.Fatalf("expected load global config error, got %v", err)
+	}
+
+	configLoadGlobal = mockValidLoadGlobal
+	global, err := LoadGlobal(ctx)
 	if err != nil {
 		t.Fatalf("expected LoadGlobal success, got: %v", err)
 	}
@@ -40,79 +34,50 @@ func TestLoadGlobal(t *testing.T) {
 		t.Fatalf("expected max_archive_gb 300, got %d", global.MaxArchiveGB)
 	}
 
-	invalidPath := filepath.Join(dir, "invalid.json")
-	writeValidatorTestFile(t, invalidPath, `{
-		"max_archive_gb": 0,
-		"lvm": {
-			"vg_name": "vg_dr",
-			"lv_name": "lv_dr",
-			"snapshot_name": "snap_dr",
-			"snapshot_size": "5G",
-			"mount_point": "/mnt/dr"
-		}
-	}`)
-	if _, err := LoadGlobal(ctx, invalidPath); err == nil || !strings.Contains(err.Error(), "invalid global config") {
+	configLoadGlobal = mockInvalidLoadGlobal
+	if _, err := LoadGlobal(ctx); err == nil || !strings.Contains(err.Error(), "invalid global config") {
 		t.Fatalf("expected invalid global config error, got %v", err)
 	}
 }
 
 func TestLoadBundle(t *testing.T) {
-	t.Parallel()
+	origLoadGlobal := configLoadGlobal
+	origLoadBundle := configLoadBundle
+	t.Cleanup(func() {
+		configLoadGlobal = origLoadGlobal
+		configLoadBundle = origLoadBundle
+	})
 
 	ctx := context.Background()
-	examplePath := filepath.Join("..", "..", "examples", "etc", "bro", "config.json")
-	bundle, err := LoadBundle(ctx, examplePath)
-	if err != nil {
-		t.Fatalf("expected example bundle to validate cleanly, got: %v", err)
-	}
-	if bundle.Config().ReverseProxyStack() == nil {
-		t.Fatal("expected example bundle to define a reverse_proxy_stack")
-	}
 
-	dir := t.TempDir()
-	globalPath := filepath.Join(dir, "config.json")
-	writeValidatorTestFile(t, globalPath, `{
-		"backup_root": "/backups",
-		"reverse_proxy_stack": "proxy-stack",
-		"lvm": {"vg_name":"vg","lv_name":"lv","snapshot_name":"snap","snapshot_size":"35G","mount_point":"/mnt/snap"}
-	}`)
-	writeValidatorTestFile(t, filepath.Join(dir, "conf.d", "proxy-stack.json"), `{
-		"user": {"name":"proxy","uid":1001,"gid":1001},
-		"reverse_proxy_provider": {
-			"type": "angie",
-			"service_name": "edge",
-			"certs_dir": "data/certs",
-			"domains_dir": "data/conf.d/domains"
-		},
-		"reverse_proxy": {}
-	}`)
-	if _, err := LoadBundle(ctx, globalPath); err == nil || !strings.Contains(err.Error(), "must not define reverse_proxy") {
-		t.Fatalf("expected empty reverse_proxy block rejection on proxy stack, got %v", err)
-	}
-
-	badGlobalPath := filepath.Join(dir, "bad-global.json")
-	writeValidatorTestFile(t, badGlobalPath, `{"timezone":"mars"}`)
-	if _, err := LoadBundle(ctx, badGlobalPath); err == nil || !strings.Contains(err.Error(), "invalid global config") {
+	configLoadGlobal = mockInvalidLoadGlobal
+	if _, err := LoadBundle(ctx); err == nil || !strings.Contains(err.Error(), "invalid global config") {
 		t.Fatalf("expected invalid global config error, got %v", err)
 	}
 
-	missingConfDirPath := filepath.Join(dir, "missing-confd.json")
-	writeValidatorTestFile(t, missingConfDirPath, `{
-		"conf_dir": "/nonexistent-conf-dir-for-validator-test",
-		"lvm": {"vg_name":"vg","lv_name":"lv","snapshot_name":"snap","snapshot_size":"35G","mount_point":"/mnt/snap"}
-	}`)
-	if _, err := LoadBundle(ctx, missingConfDirPath); err == nil || !strings.Contains(err.Error(), "load bundle") {
+	configLoadGlobal = mockValidLoadGlobal
+	configLoadBundle = mockFailingLoadBundle
+	if _, err := LoadBundle(ctx); err == nil || !strings.Contains(err.Error(), "load bundle") {
 		t.Fatalf("expected load bundle error, got %v", err)
 	}
 
-	badStackGlobal := filepath.Join(dir, "bad-stack-global.json")
-	writeValidatorTestFile(t, badStackGlobal, `{
-		"conf_dir": "`+filepath.Join(dir, "bad-confd")+`",
-		"lvm": {"vg_name":"vg","lv_name":"lv","snapshot_name":"snap","snapshot_size":"35G","mount_point":"/mnt/snap"}
-	}`)
-	writeValidatorTestFile(t, filepath.Join(dir, "bad-confd", "app.json"), `{"zstd_level":99}`)
-	if _, err := LoadBundle(ctx, badStackGlobal); err == nil || !strings.Contains(err.Error(), `validate stack "app"`) {
+	configLoadBundle = mockInvalidStackLoadBundle
+	if _, err := LoadBundle(ctx); err == nil || !strings.Contains(err.Error(), `validate stack "service_stack"`) {
 		t.Fatalf("expected stack validation error, got %v", err)
+	}
+
+	configLoadBundle = mockInvalidProxyLoadBundle
+	if _, err := LoadBundle(ctx); err == nil || !strings.Contains(err.Error(), "reverse_proxy") {
+		t.Fatalf("expected reverse_proxy validation error, got %v", err)
+	}
+
+	configLoadBundle = mockValidLoadBundle
+	bundle, err := LoadBundle(ctx)
+	if err != nil {
+		t.Fatalf("expected bundle to validate cleanly, got: %v", err)
+	}
+	if len(bundle.Config().Stacks) != 1 {
+		t.Fatalf("expected 1 stack in validated bundle, got %d", len(bundle.Config().Stacks))
 	}
 }
 
@@ -144,28 +109,21 @@ func TestValidateBundle(t *testing.T) {
 
 	overlapGlobal := validTestGlobalConfig()
 	overlapGlobal.ReverseProxyStack = ""
-	overlapGlobal.ConfDir = "/etc/external-bro-confd"
-	overlapGlobal.ProfilesDir = "/etc/external-bro-profiles"
 	overlapGlobal.RestoreWorkDir = "/var/bro-work"
-	overlapGlobal.LockFile = "/var/locks/bro.lock"
 	overlapGlobal.Destinations = []config.DestinationConfig{
 		{Name: "overlap_store", Type: config.DestTypeDir, BackupDir: "/var/backups_dir"},
 	}
 	for _, hostPath := range []string{
-		"/opt/bro-cfg/conf.d/app.json",
-		"/etc/external-bro-confd/site.json",
-		"/etc/external-bro-profiles/wp.json",
 		"/var/backups/stack/archive.tar",
+		"/var/bro-work",
 		"/var/bro-work/restore-1",
-		"/var/locks/bro.lock",
 	} {
 		overlapStack := validTestStackConfig()
 		overlapStack.Destinations = []string{"overlap_store"}
 		overlapStack.HostFiles = []config.HostFileConfig{{Path: hostPath, FileMode: "0600"}}
 		if _, err := ValidateBundle(&config.Bundle{
-			ConfigDir: "/opt/bro-cfg",
-			Global:    overlapGlobal,
-			Stacks:    []config.StackConfig{overlapStack},
+			Global: overlapGlobal,
+			Stacks: []config.StackConfig{overlapStack},
 		}); err == nil || !strings.Contains(err.Error(), "overlaps protected") {
 			t.Fatalf("expected overlap error for host path %q, got %v", hostPath, err)
 		}
@@ -187,6 +145,21 @@ func TestValidateBundle(t *testing.T) {
 	}
 	if len(validated.Config().Stacks) != 1 || validated.Config().Stacks[0].Name != okStack.Name {
 		t.Fatalf("unexpected validated bundle contents: %+v", validated.Config())
+	}
+}
+
+func TestValidateBundleRejectsEtcBroHostFile(t *testing.T) {
+	t.Parallel()
+
+	etcBroGlobal := validTestGlobalConfig()
+	etcBroStack := validTestStackConfig()
+	etcBroStack.Destinations = nil
+	etcBroStack.HostFiles = []config.HostFileConfig{{Path: "/etc/bro/config.json", FileMode: "0600"}}
+	if _, err := ValidateBundle(&config.Bundle{
+		Global: etcBroGlobal,
+		Stacks: []config.StackConfig{etcBroStack},
+	}); err == nil || !strings.Contains(err.Error(), "protected system location") {
+		t.Fatalf("expected protected system location error for /etc/bro/config.json, got %v", err)
 	}
 }
 
