@@ -13,13 +13,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/atomicfile"
 )
 
 var (
 	jsonMarshalIndent = json.MarshalIndent
 	sha256FileFn      = sha256File
 	walkDir           = filepath.WalkDir
-	osRemove          = os.Remove
 )
 
 // AssembleContainer hashes all staged artifacts, writes manifest.json, and packages an uncompressed TAR container.
@@ -125,35 +126,31 @@ func collectStagedFiles(stagingDir string) ([]stagedFile, error) {
 
 func writeUncompressedTar(targetTarPath string, manifestBytes []byte, files []stagedFile, modTime time.Time) error {
 	cleanTarget := filepath.Clean(targetTarPath)
-	outFile, err := os.OpenFile(cleanTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("create container archive %q: %w", cleanTarget, err)
+	targetDir := filepath.Dir(cleanTarget)
+	targetName := filepath.Base(cleanTarget)
+
+	if pruneErr := atomicfile.PruneStaleParts(targetDir); pruneErr != nil {
+		return fmt.Errorf("prune stale partial containers in %q: %w", targetDir, pruneErr)
 	}
 
-	tw := tar.NewWriter(outFile)
-	writeErr := writeManifestEntry(tw, manifestBytes, modTime)
-	if writeErr == nil {
-		for _, item := range files {
-			if err := writeStagedFileEntry(tw, item, modTime); err != nil {
-				writeErr = err
-				break
+	writeErr := atomicfile.Write(targetDir, targetName, 0o600, func(outFile *os.File) error {
+		tw := tar.NewWriter(outFile)
+		entryErr := writeManifestEntry(tw, manifestBytes, modTime)
+		if entryErr == nil {
+			for _, item := range files {
+				if err := writeStagedFileEntry(tw, item, modTime); err != nil {
+					entryErr = err
+					break
+				}
 			}
 		}
+		tarCloseErr := tw.Close()
+		return errors.Join(entryErr, tarCloseErr)
+	})
+	if writeErr != nil {
+		return fmt.Errorf("write container %q: %w", cleanTarget, writeErr)
 	}
-
-	tarCloseErr := tw.Close()
-	syncErr := outFile.Sync()
-	chmodErr := outFile.Chmod(0o600)
-	fileCloseErr := outFile.Close()
-
-	if combined := errors.Join(writeErr, tarCloseErr, syncErr, chmodErr, fileCloseErr); combined != nil {
-		if rmErr := osRemove(cleanTarget); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return errors.Join(combined, rmErr)
-		}
-		return fmt.Errorf("write container %q: %w", cleanTarget, combined)
-	}
-
-	return ensureNonEmptyFile(cleanTarget)
+	return nil
 }
 
 func writeManifestEntry(tw *tar.Writer, manifestBytes []byte, modTime time.Time) error {

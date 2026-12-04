@@ -359,3 +359,69 @@ func TestSelfBackupExecutionAndPrune(t *testing.T) {
 		t.Fatalf("expected prune local selfbackups error, got %v", err)
 	}
 }
+
+func TestSelfBackupPrunesStalePartsBeforeFreeSpace(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	pPath, gPath := writeFakeAccounts(t, root, "app-self-part")
+	runner := &fakeOrchRunner{}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+	bundle := buildTestBundle(t, root, "app-self-part")
+
+	selfDir := filepath.Join(bundle.Global.BackupRoot, config.ReservedSelfBackupName)
+	if err := os.MkdirAll(selfDir, 0o700); err != nil {
+		t.Fatalf("mkdir selfDir: %v", err)
+	}
+	stalePart := filepath.Join(selfDir, ".bro-selfstale.part")
+	if err := os.WriteFile(stalePart, []byte("stale-self"), 0o600); err != nil {
+		t.Fatalf("write stale part: %v", err)
+	}
+
+	checkedFreeSpace := false
+	orch.LVM.AvailBytesFn = func(_ string) (uint64, error) {
+		checkedFreeSpace = true
+		if _, err := os.Stat(stalePart); !errors.Is(err, os.ErrNotExist) {
+			return 0, errors.New("stale self part still present during CheckFreeSpace")
+		}
+		return 100 << 30, nil
+	}
+
+	if err := orch.SelfBackup(context.Background(), mustValidateBundle(t, &bundle), &SelfBackupOptions{
+		Out:    io.Discard,
+		NoSync: true,
+	}); err != nil {
+		t.Fatalf("SelfBackup failed: %v", err)
+	}
+	if !checkedFreeSpace {
+		t.Fatal("expected CheckFreeSpace to run")
+	}
+
+	readOnlyPerm := os.FileMode(0o500)
+	writablePerm := os.FileMode(0o700)
+	roRoot := t.TempDir()
+	roBundle := buildTestBundle(t, roRoot, "app-self-part")
+	roSelfDir := filepath.Join(roBundle.Global.BackupRoot, config.ReservedSelfBackupName)
+	if err := os.MkdirAll(roSelfDir, writablePerm); err != nil {
+		t.Fatalf("mkdir roSelfDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(roSelfDir, ".bro-selfstuck.part"), []byte("stuck"), 0o600); err != nil {
+		t.Fatalf("write stuck part: %v", err)
+	}
+	if err := os.Chmod(roSelfDir, readOnlyPerm); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	t.Cleanup(func() {
+		if cErr := os.Chmod(roSelfDir, writablePerm); cErr != nil {
+			t.Errorf("cleanup chmod: %v", cErr)
+		}
+	})
+
+	roOrch := newTestOrchestrator(runner, pPath, gPath, nil)
+	if err := roOrch.SelfBackup(context.Background(), mustValidateBundle(t, &roBundle), &SelfBackupOptions{
+		Out:    io.Discard,
+		NoSync: true,
+	}); err == nil || !strings.Contains(err.Error(), "prune stale selfbackup partial archives") {
+		t.Fatalf("expected prune stale selfbackup partial archives error, got %v", err)
+	}
+}

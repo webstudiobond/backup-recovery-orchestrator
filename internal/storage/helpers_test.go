@@ -90,14 +90,3 @@ func makeReadOnlyDir(t *testing.T, dir string) {
 		}
 	})
 }
-
-func failingRootClose(root *os.Root) error {
-	if err := root.Close(); err != nil {
-		return errors.Join(errors.New("simulated root close error"), err)
-	}
-	return errors.New("simulated root close error")
-}
-
-func failingOSRemove(_ string) error {
-	return errors.New("simulated os remove error")
-}

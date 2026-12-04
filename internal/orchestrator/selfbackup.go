@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/atomicfile"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/storage"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/validator"
@@ -54,8 +55,8 @@ func (o *Orchestrator) SelfBackup(ctx context.Context, bundle *validator.Bundle,
 		return nil
 	}
 
-	if err := pruneStaleWorkDirs(backupWorkDir(rawBundle.Global.BackupRoot)); err != nil {
-		return fmt.Errorf("prepare selfbackup work directory: %w", err)
+	if err := prepareSelfBackupDirs(rawBundle.Global.BackupRoot); err != nil {
+		return err
 	}
 	if err := o.LVM.CheckFreeSpace(ctx, rawBundle.Global.BackupRoot, rawBundle.Global.MinFreeGB); err != nil {
 		return fmt.Errorf("check free space: %w", err)
@@ -91,6 +92,17 @@ func (o *Orchestrator) SelfBackup(ctx context.Context, bundle *validator.Bundle,
 	}
 
 	return errors.Join(syncErrs...)
+}
+
+func prepareSelfBackupDirs(backupRoot string) error {
+	if err := pruneStaleWorkDirs(backupWorkDir(backupRoot)); err != nil {
+		return fmt.Errorf("prepare selfbackup work directory: %w", err)
+	}
+	localDir := filepath.Join(backupRoot, config.ReservedSelfBackupName)
+	if err := atomicfile.PruneStaleParts(localDir); err != nil {
+		return fmt.Errorf("prune stale selfbackup partial archives: %w", err)
+	}
+	return nil
 }
 
 func (o *Orchestrator) buildSelfBackupContainer(

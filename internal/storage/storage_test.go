@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -405,45 +406,145 @@ func TestCopyArchiveIfChangedBranches(t *testing.T) {
 	}
 }
 
-func TestCopyArchiveIfChangedMockedErrors(t *testing.T) {
-	origRootClose := rootClose
-	origOSRemove := osRemove
-	t.Cleanup(func() {
-		rootClose = origRootClose
-		osRemove = origOSRemove
-	})
+func TestSyncArchiveAndStackPruneStaleParts(t *testing.T) {
+	t.Parallel()
 
+	ctx := context.Background()
 	root := t.TempDir()
-	validFile := filepath.Join(root, "valid_mock.tar")
-	if err := os.WriteFile(validFile, []byte("content"), 0o600); err != nil {
-		t.Fatalf("write file: %v", err)
+	localDir := filepath.Join(root, "local", "app-atom")
+	remoteRoot := filepath.Join(root, "remote")
+	remoteStackDir := filepath.Join(remoteRoot, "app-atom")
+
+	latestName := "app-atom_2026-11-16_01-00-00.tar"
+	srcArchive := createFakeArchive(t, localDir, latestName, "fresh-tar")
+	createFakeArchive(t, remoteStackDir, ".bro-stale1.part", "half-written")
+	createFakeArchive(t, remoteStackDir, "app-atom_2026-11-15_01-00-00.tar", "older")
+	if err := os.Mkdir(filepath.Join(remoteStackDir, ".bro-dir.part"), 0o700); err != nil {
+		t.Fatalf("mkdir dir part: %v", err)
+	}
+	victim := filepath.Join(root, "outside-victim.txt")
+	if err := os.WriteFile(victim, []byte("safe"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	if err := os.Symlink(victim, filepath.Join(remoteStackDir, ".bro-link.part")); err != nil {
+		t.Fatalf("symlink part: %v", err)
 	}
 
-	t.Run("root_close_error", func(t *testing.T) {
-		rootClose = failingRootClose
-		t.Cleanup(func() {
-			rootClose = origRootClose
-		})
-		dstDir := t.TempDir()
-		_, err := copyArchiveIfChanged(context.Background(), validFile, dstDir)
-		if err == nil || !strings.Contains(err.Error(), "simulated root close error") {
-			t.Fatalf("expected root close error, got err=%v", err)
-		}
-	})
+	dest := config.DestinationConfig{Name: "dir-atom", Type: config.DestTypeDir, BackupDir: remoteRoot}
+	mgr := NewManager(&fakeStorageRunner{}, newMockVerifier())
+	res, err := mgr.SyncArchive(ctx, &dest, "app-atom", srcArchive, 2)
+	if err != nil {
+		t.Fatalf("SyncArchive error: %v", err)
+	}
+	if !slices.Equal(res.Copied, []string{latestName}) {
+		t.Fatalf("expected copied %s, got %+v", latestName, res)
+	}
+	if _, statErr := os.Stat(filepath.Join(remoteStackDir, ".bro-stale1.part")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected stale part removed, got err=%v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(remoteStackDir, ".bro-dir.part")); statErr != nil {
+		t.Fatalf("expected dir preserved, got %v", statErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(remoteStackDir, ".bro-link.part")); statErr != nil {
+		t.Fatalf("expected symlink preserved, got %v", statErr)
+	}
+	if victimData, vErr := os.ReadFile(filepath.Clean(victim)); vErr != nil || string(victimData) != "safe" {
+		t.Fatalf("victim altered: %q err=%v", victimData, vErr)
+	}
 
-	t.Run("os_remove_error_on_cleanup", func(t *testing.T) {
-		dirAsSrc := filepath.Join(root, "dir_mock_src.tar")
-		if err := os.MkdirAll(dirAsSrc, 0o700); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
-		osRemove = failingOSRemove
-		t.Cleanup(func() {
-			osRemove = origOSRemove
-		})
-		dstDir := t.TempDir()
-		copied, err := copyArchiveIfChanged(context.Background(), dirAsSrc, dstDir)
-		if copied || err == nil || !strings.Contains(err.Error(), "simulated os remove error") {
-			t.Fatalf("expected os remove error, got copied=%v err=%v", copied, err)
-		}
-	})
+	createFakeArchive(t, remoteStackDir, ".bro-stale2.part", "half-written-2")
+	if _, stackErr := mgr.SyncStack(ctx, &dest, localDir, "app-atom", 2); stackErr != nil {
+		t.Fatalf("SyncStack error: %v", stackErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(remoteStackDir, ".bro-stale2.part")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected SyncStack stale part removed, got err=%v", statErr)
+	}
+}
+
+func TestSyncFailsOnReadOnlyStalePart(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-ro-part"
+	localDir := filepath.Join(root, "local", stackName)
+	src := createFakeArchive(t, localDir, stackName+"_2026-11-16_01-00-00.tar", "payload")
+	remoteRoot := filepath.Join(root, "remote")
+	remoteStackDir := filepath.Join(remoteRoot, stackName)
+	createFakeArchive(t, remoteStackDir, ".bro-stuck.part", "stuck")
+	makeReadOnlyDir(t, remoteStackDir)
+
+	dest := config.DestinationConfig{Name: "dir-ro", Type: config.DestTypeDir, BackupDir: remoteRoot}
+	mgr := NewManager(&fakeStorageRunner{}, newMockVerifier())
+	if _, err := mgr.SyncArchive(ctx, &dest, stackName, src, 1); err == nil {
+		t.Fatal("expected SyncArchive error on readonly stale part")
+	}
+	if _, err := mgr.SyncStack(ctx, &dest, localDir, stackName, 1); err == nil {
+		t.Fatal("expected SyncStack error on readonly stale part")
+	}
+}
+
+func TestCopyArchiveIfChangedPreservesTargetAndReplacesSymlink(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	dirAsSrc := filepath.Join(root, "dir-src.tar")
+	if err := os.MkdirAll(dirAsSrc, 0o700); err != nil {
+		t.Fatalf("mkdir dirAsSrc: %v", err)
+	}
+	srcInfo, statErr := os.Stat(dirAsSrc)
+	if statErr != nil {
+		t.Fatalf("stat dirAsSrc: %v", statErr)
+	}
+
+	dstDir := filepath.Join(root, "dst")
+	existingPayload := bytes.Repeat([]byte("z"), int(srcInfo.Size())+7)
+	existingDst := createFakeArchive(t, dstDir, "dir-src.tar", string(existingPayload))
+	if copied, err := copyArchiveIfChanged(ctx, dirAsSrc, dstDir); copied || err == nil {
+		t.Fatalf("expected copyArchiveIfChanged error, got copied=%v err=%v", copied, err)
+	}
+	preserved, readErr := os.ReadFile(filepath.Clean(existingDst))
+	if readErr != nil || !bytes.Equal(preserved, existingPayload) {
+		t.Fatalf("existing destination modified on copy error: len=%d err=%v", len(preserved), readErr)
+	}
+
+	srcFile := createFakeArchive(t, root, "symlink-target.tar", "same-sz")
+	victim := filepath.Join(root, "victim.tar")
+	if err := os.WriteFile(victim, []byte("victim1"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	dstLink := filepath.Join(dstDir, "symlink-target.tar")
+	if err := os.Symlink(victim, dstLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	copied, err := copyArchiveIfChanged(ctx, srcFile, dstDir)
+	if err != nil || !copied {
+		t.Fatalf("expected symlink replaced with copied=true, got copied=%v err=%v", copied, err)
+	}
+	linfo, lerr := os.Lstat(dstLink)
+	if lerr != nil || !linfo.Mode().IsRegular() {
+		t.Fatalf("expected regular file at destination, got mode=%v err=%v", linfo.Mode(), lerr)
+	}
+	victimData, vErr := os.ReadFile(filepath.Clean(victim))
+	if vErr != nil || string(victimData) != "victim1" {
+		t.Fatalf("victim altered: %q err=%v", victimData, vErr)
+	}
+}
+
+func TestCopyArchiveIfChangedRejectsEmptySource(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	dstDir := filepath.Join(root, "dst")
+	emptySrc := createFakeArchive(t, root, "empty-src.tar", "")
+	existingNonEmpty := createFakeArchive(t, dstDir, "empty-src.tar", "healthy-remote")
+	if copied, emptyErr := copyArchiveIfChanged(ctx, emptySrc, dstDir); copied || emptyErr == nil {
+		t.Fatalf("expected error copying empty source archive, got copied=%v err=%v", copied, emptyErr)
+	}
+	if kept, rErr := os.ReadFile(filepath.Clean(existingNonEmpty)); rErr != nil || string(kept) != "healthy-remote" {
+		t.Fatalf("expected existing remote archive preserved, got %q err=%v", kept, rErr)
+	}
 }

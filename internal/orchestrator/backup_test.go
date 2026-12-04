@@ -640,3 +640,197 @@ func makeWarnOrchTarBytes() ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+func TestBackupSingleStackPrunesStalePartsBeforeFreeSpace(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-part-prune"
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	bundle := buildTestBundle(t, root, stackName)
+	runner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: stackName,
+	}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+
+	localStackDir := filepath.Join(bundle.Global.BackupRoot, stackName)
+	if err := os.MkdirAll(localStackDir, 0o700); err != nil {
+		t.Fatalf("mkdir localStackDir: %v", err)
+	}
+	stalePart := filepath.Join(localStackDir, ".bro-stale1234.part")
+	if err := os.WriteFile(stalePart, []byte("stale-partial-archive"), 0o600); err != nil {
+		t.Fatalf("write stale part: %v", err)
+	}
+
+	checkedFreeSpace := false
+	orch.LVM.AvailBytesFn = func(_ string) (uint64, error) {
+		checkedFreeSpace = true
+		if _, err := os.Stat(stalePart); !errors.Is(err, os.ErrNotExist) {
+			return 0, errors.New("stale part still present during CheckFreeSpace")
+		}
+		return 100 << 30, nil
+	}
+
+	if err := orch.backupSingleStack(ctx, io.Discard, &bundle.Global, bundle.ReverseProxyStack(), &bundle.Stacks[0], true); err != nil {
+		t.Fatalf("backupSingleStack failed: %v", err)
+	}
+	if !checkedFreeSpace {
+		t.Fatal("expected CheckFreeSpace to run")
+	}
+
+	readOnlyPerm := os.FileMode(0o500)
+	writablePerm := os.FileMode(0o700)
+	roRoot := t.TempDir()
+	roBundle := buildTestBundle(t, roRoot, stackName)
+	roStackDir := filepath.Join(roBundle.Global.BackupRoot, stackName)
+	if err := os.MkdirAll(roStackDir, writablePerm); err != nil {
+		t.Fatalf("mkdir roStackDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(roStackDir, ".bro-stuck.part"), []byte("stuck"), 0o600); err != nil {
+		t.Fatalf("write stuck part: %v", err)
+	}
+	if err := os.Chmod(roStackDir, readOnlyPerm); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	t.Cleanup(func() {
+		if cErr := os.Chmod(roStackDir, writablePerm); cErr != nil {
+			t.Errorf("cleanup chmod: %v", cErr)
+		}
+	})
+
+	roOrch := newTestOrchestrator(runner, pPath, gPath, nil)
+	if err := roOrch.backupSingleStack(ctx, io.Discard, &roBundle.Global, roBundle.ReverseProxyStack(), &roBundle.Stacks[0], true); err == nil || !strings.Contains(err.Error(), "prune stale partial archives") {
+		t.Fatalf("expected prune stale partial archives error, got %v", err)
+	}
+}
+
+func appendSecondTestStack(t *testing.T, root string, bundle *config.Bundle, name string, uid uint32) {
+	t.Helper()
+	secondDir := filepath.Join(root, "home", name)
+	if err := os.MkdirAll(secondDir, 0o750); err != nil {
+		t.Fatalf("mkdir secondDir: %v", err)
+	}
+	secondCompose := filepath.Join(secondDir, "docker-compose.yaml")
+	if err := os.WriteFile(secondCompose, []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatalf("write secondCompose: %v", err)
+	}
+	secondStack := bundle.Stacks[0]
+	secondStack.Name = name
+	secondStack.StackDir = secondDir
+	secondStack.ComposeFile = secondCompose
+	secondStack.User = config.UserConfig{Name: name, UID: uid, GID: uid}
+	secondStack.HostFiles = nil
+	secondStack.DAC = nil
+	secondStack.Databases = nil
+	secondStack.ReverseProxy = config.StackReverseProxyConfig{}
+	secondStack.RestoreSteps = nil
+	bundle.Stacks = append(bundle.Stacks, secondStack)
+}
+
+func TestBackupPrunesAllStalePartsUpFront(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	pPath, gPath := writeFakeAccounts(t, root, "app-first")
+	bundle := buildTestBundle(t, root, "app-first")
+	secondName := "app-second-upfront"
+	appendSecondTestStack(t, root, &bundle, secondName, 1011)
+
+	staleSecond := filepath.Join(bundle.Global.BackupRoot, secondName, ".bro-second.part")
+	staleSelf := filepath.Join(bundle.Global.BackupRoot, config.ReservedSelfBackupName, ".bro-self.part")
+	for _, p := range []string{staleSecond, staleSelf} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir %q: %v", filepath.Dir(p), err)
+		}
+		if err := os.WriteFile(p, []byte("stale"), 0o600); err != nil {
+			t.Fatalf("write %q: %v", p, err)
+		}
+	}
+
+	runner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: "app-first",
+		onRun: func(spec *cmdexec.Spec) error {
+			if spec.Name == cmdexec.BinLVCreate {
+				return os.MkdirAll(filepath.Join(bundle.Global.LVM.MountPoint, secondName), 0o750)
+			}
+			return nil
+		},
+	}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+	availChecks := 0
+	orch.LVM.AvailBytesFn = func(_ string) (uint64, error) {
+		availChecks++
+		if availChecks == 1 {
+			for _, p := range []string{staleSecond, staleSelf} {
+				if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+					return 0, errors.New("stale part still present on first CheckFreeSpace: " + p)
+				}
+			}
+		}
+		return 100 << 30, nil
+	}
+
+	if err := orch.Backup(ctx, mustValidateBundle(t, &bundle), &BackupOptions{Out: io.Discard, NoSync: true}); err != nil {
+		t.Fatalf("Backup failed: %v", err)
+	}
+	if availChecks == 0 {
+		t.Fatal("expected CheckFreeSpace to run")
+	}
+}
+
+func TestBackupPruneWarnDoesNotBlockHealthyStack(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	pPath, gPath := writeFakeAccounts(t, root, "app-first")
+	bundle := buildTestBundle(t, root, "app-first")
+	secondName := "app-second-healthy"
+	appendSecondTestStack(t, root, &bundle, secondName, 1011)
+
+	readOnlyPerm := os.FileMode(0o500)
+	writablePerm := os.FileMode(0o700)
+	for _, dirName := range []string{"app-first", config.ReservedSelfBackupName} {
+		lockedDir := filepath.Join(bundle.Global.BackupRoot, dirName)
+		if err := os.MkdirAll(lockedDir, writablePerm); err != nil {
+			t.Fatalf("mkdir %q: %v", lockedDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedDir, ".bro-stuck.part"), []byte("stuck"), 0o600); err != nil {
+			t.Fatalf("write stuck part in %q: %v", lockedDir, err)
+		}
+		if err := os.Chmod(lockedDir, readOnlyPerm); err != nil {
+			t.Fatalf("chmod 0500 %q: %v", lockedDir, err)
+		}
+		dirCopy := lockedDir
+		t.Cleanup(func() {
+			if cErr := os.Chmod(dirCopy, writablePerm); cErr != nil {
+				t.Errorf("cleanup chmod %q: %v", dirCopy, cErr)
+			}
+		})
+	}
+
+	runner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: secondName,
+	}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+
+	var outBuf bytes.Buffer
+	err := orch.Backup(ctx, mustValidateBundle(t, &bundle), &BackupOptions{Out: &outBuf, NoSync: true})
+	if err == nil {
+		t.Fatal("expected Backup error from locked stack and selfbackup directories")
+	}
+	outStr := outBuf.String()
+	assertContainsAll(t, outStr, []string{
+		"[backup-warn] stack=app-first prune_stale_parts_err=",
+		"[backup-warn] stack=" + config.ReservedSelfBackupName + " prune_stale_parts_err=",
+	})
+	secondArchive := filepath.Join(bundle.Global.BackupRoot, secondName, secondName+"_2026-11-16_15-00-00.tar")
+	if _, statErr := os.Stat(secondArchive); statErr != nil {
+		t.Fatalf("expected healthy second stack archive created despite first stack warning: %v", statErr)
+	}
+}

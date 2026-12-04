@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/archive"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/atomicfile"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/storage"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/validator"
@@ -58,6 +59,7 @@ func (o *Orchestrator) Backup(ctx context.Context, bundle *validator.Bundle, opt
 	if err := pruneStaleWorkDirs(backupWorkDir(rawBundle.Global.BackupRoot)); err != nil {
 		return fmt.Errorf("prepare backup work directory: %w", err)
 	}
+	pruneStaleBackupParts(out, rawBundle.Global.BackupRoot, targets, len(opts.Stacks) == 0)
 
 	reverseProxyStack := rawBundle.ReverseProxyStack()
 	var stackErrs []error
@@ -83,11 +85,21 @@ func (o *Orchestrator) Backup(ctx context.Context, bundle *validator.Bundle, opt
 	return errors.Join(stackErrs...)
 }
 
-func (o *Orchestrator) backupSingleStack(ctx context.Context, out io.Writer, global *config.GlobalConfig, reverseProxyStack, stack *config.StackConfig, noSync bool) error {
-	if err := o.LVM.CheckFreeSpace(ctx, global.BackupRoot, stack.MinFreeGB); err != nil {
-		return fmt.Errorf("check free space: %w", err)
+func pruneStaleBackupParts(out io.Writer, backupRoot string, targets []config.StackConfig, includeSelf bool) {
+	for i := range targets {
+		stackName := targets[i].Name
+		if err := atomicfile.PruneStaleParts(filepath.Join(backupRoot, stackName)); err != nil {
+			writeLine(out, fmt.Sprintf("[backup-warn] stack=%s prune_stale_parts_err=%v", stackName, err))
+		}
 	}
+	if includeSelf {
+		if err := atomicfile.PruneStaleParts(filepath.Join(backupRoot, config.ReservedSelfBackupName)); err != nil {
+			writeLine(out, fmt.Sprintf("[backup-warn] stack=%s prune_stale_parts_err=%v", config.ReservedSelfBackupName, err))
+		}
+	}
+}
 
+func (o *Orchestrator) backupSingleStack(ctx context.Context, out io.Writer, global *config.GlobalConfig, reverseProxyStack, stack *config.StackConfig, noSync bool) error {
 	nowFn := o.Now
 	if nowFn == nil {
 		nowFn = defaultOrchestratorNow
@@ -99,6 +111,13 @@ func (o *Orchestrator) backupSingleStack(ctx context.Context, out io.Writer, glo
 
 	if err := os.MkdirAll(localStackDir, 0o700); err != nil {
 		return fmt.Errorf("create local backup directory %q: %w", localStackDir, err)
+	}
+	if err := atomicfile.PruneStaleParts(localStackDir); err != nil {
+		return fmt.Errorf("prune stale partial archives in %q: %w", localStackDir, err)
+	}
+
+	if err := o.LVM.CheckFreeSpace(ctx, global.BackupRoot, stack.MinFreeGB); err != nil {
+		return fmt.Errorf("check free space: %w", err)
 	}
 
 	stagingDir, mkErr := createWorkSubdir(backupWorkDir(global.BackupRoot), fmt.Sprintf("%s%s-*", stageDirPrefix, stack.Name))

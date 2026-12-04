@@ -52,6 +52,11 @@ func TestUTCAndMixedRetention(t *testing.T) {
 			fileName: "app-utc_2026-11-16_15-04-05_UTC.tar.tmp",
 			wantOK:   false,
 		},
+		{
+			name:     "bro temporary part",
+			fileName: ".bro-0123456789abcdef.part",
+			wantOK:   false,
+		},
 	}
 
 	for _, tc := range parseCases {
@@ -76,6 +81,7 @@ func TestUTCAndMixedRetention(t *testing.T) {
 	createFakeArchive(t, localDir, "app-utc_2026-11-14_12-00-00_UTC.tar", "d3")
 	createFakeArchive(t, localDir, "app-utc_2026-11-16_12-00-00_UTC.tar", "d4")
 	createFakeArchive(t, localDir, "app-utc_not-a-timestamp.tar", "ignored")
+	createFakeArchive(t, localDir, ".bro-0123456789abcdef.part", "ignored-part")
 
 	pruned, err := PruneLocal(ctx, localDir, stackName, 2)
 	if err != nil {
@@ -87,7 +93,7 @@ func TestUTCAndMixedRetention(t *testing.T) {
 	if !slices.Contains(pruned, "app-utc_2026-11-10_12-00-00_UTC.tar") || !slices.Contains(pruned, "app-utc_2026-11-12_12-00-00.tar") {
 		t.Fatalf("unexpected pruned set: %+v", pruned)
 	}
-	for _, kept := range []string{"app-utc_2026-11-14_12-00-00_UTC.tar", "app-utc_2026-11-16_12-00-00_UTC.tar", "app-utc_not-a-timestamp.tar"} {
+	for _, kept := range []string{"app-utc_2026-11-14_12-00-00_UTC.tar", "app-utc_2026-11-16_12-00-00_UTC.tar", "app-utc_not-a-timestamp.tar", ".bro-0123456789abcdef.part"} {
 		if _, statErr := os.Stat(filepath.Join(localDir, kept)); statErr != nil {
 			t.Fatalf("expected %q to remain after pruning: %v", kept, statErr)
 		}

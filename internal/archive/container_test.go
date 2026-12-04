@@ -313,19 +313,33 @@ func TestCollectStagedFiles(t *testing.T) {
 }
 
 func TestWriteUncompressedTarErrors(t *testing.T) {
+	t.Parallel()
+
 	root := t.TempDir()
 	validData := filepath.Join(root, "valid.txt")
 	if err := os.WriteFile(validData, []byte("data"), 0o600); err != nil {
 		t.Fatalf("write valid data: %v", err)
 	}
 
-	origRemove := osRemove
+	readOnlyPerm := os.FileMode(0o500)
+	writablePerm := os.FileMode(0o700)
+	readOnlyTargetDir := filepath.Join(root, "ro_target")
+	if err := os.MkdirAll(readOnlyTargetDir, writablePerm); err != nil {
+		t.Fatalf("mkdir ro_target: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(readOnlyTargetDir, ".bro-deadbeef.part"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale part: %v", err)
+	}
+	if err := os.Chmod(readOnlyTargetDir, readOnlyPerm); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
 	t.Cleanup(func() {
-		osRemove = origRemove
+		if cErr := os.Chmod(readOnlyTargetDir, writablePerm); cErr != nil {
+			t.Errorf("cleanup chmod: %v", cErr)
+		}
 	})
 
 	tests := []struct {
-		setupMock  func(t *testing.T)
 		name       string
 		targetPath string
 		files      []stagedFile
@@ -346,16 +360,10 @@ func TestWriteUncompressedTarErrors(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:       "remove_failure_on_error",
-			targetPath: filepath.Join(root, "tar_fail2.tar"),
+			name:       "stale_part_in_readonly_dir",
+			targetPath: filepath.Join(readOnlyTargetDir, "tar_fail2.tar"),
 			files: []stagedFile{
-				{absPath: filepath.Join(root, "nonexistent.txt"), relPath: "missing.txt"},
-			},
-			setupMock: func(t *testing.T) {
-				t.Helper()
-				osRemove = func(string) error {
-					return errors.New("simulated remove error")
-				}
+				{absPath: validData, relPath: "valid.txt", size: 4, mode: 0o600},
 			},
 			wantErr: true,
 		},
@@ -363,16 +371,98 @@ func TestWriteUncompressedTarErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			osRemove = origRemove
-			if tt.setupMock != nil {
-				tt.setupMock(t)
-			}
-
+			t.Parallel()
 			err := writeUncompressedTar(tt.targetPath, []byte("manifest"), tt.files, time.Now())
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("writeUncompressedTar error = %v, wantErr = %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestWriteUncompressedTarPrunesStaleParts(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stalePart := filepath.Join(dir, ".bro-1111222233334444.part")
+	if err := os.WriteFile(stalePart, []byte("old-part"), 0o600); err != nil {
+		t.Fatalf("write stale part: %v", err)
+	}
+	keepDir := filepath.Join(dir, ".bro-keepdir.part")
+	if err := os.Mkdir(keepDir, 0o700); err != nil {
+		t.Fatalf("mkdir keepDir: %v", err)
+	}
+
+	target := filepath.Join(dir, "app-atomic_2026-11-16_12-00-00.tar")
+	if err := writeUncompressedTar(target, []byte("manifest\n"), nil, time.Now()); err != nil {
+		t.Fatalf("writeUncompressedTar error: %v", err)
+	}
+
+	info, statErr := os.Stat(target)
+	if statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 container, got mode=%v err=%v", info.Mode().Perm(), statErr)
+	}
+	if _, err := os.Stat(stalePart); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale part pruned, got err=%v", err)
+	}
+	if _, err := os.Stat(keepDir); err != nil {
+		t.Fatalf("expected directory preserved, got err=%v", err)
+	}
+}
+
+func TestWriteUncompressedTarErrorPreservesExisting(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "existing.tar")
+	if err := os.WriteFile(target, []byte("healthy-tar"), 0o600); err != nil {
+		t.Fatalf("write existing: %v", err)
+	}
+
+	err := writeUncompressedTar(target, []byte("manifest\n"), []stagedFile{
+		{absPath: filepath.Join(dir, "missing.txt"), relPath: "missing.txt", size: 5, mode: 0o600},
+	}, time.Now())
+	if err == nil {
+		t.Fatal("expected writeUncompressedTar error")
+	}
+
+	data, readErr := os.ReadFile(filepath.Clean(target))
+	if readErr != nil || string(data) != "healthy-tar" {
+		t.Fatalf("existing archive altered: %q err=%v", data, readErr)
+	}
+	entries, dirErr := os.ReadDir(dir)
+	if dirErr != nil {
+		t.Fatalf("ReadDir: %v", dirErr)
+	}
+	if len(entries) != 1 || entries[0].Name() != "existing.tar" {
+		t.Fatalf("unexpected directory entries after failed write: %v", entries)
+	}
+}
+
+func TestWriteUncompressedTarReplacesSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(victim, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	target := filepath.Join(dir, "symlinked.tar")
+	if err := os.Symlink(victim, target); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	if err := writeUncompressedTar(target, []byte("manifest\n"), nil, time.Now()); err != nil {
+		t.Fatalf("writeUncompressedTar error: %v", err)
+	}
+
+	linfo, lerr := os.Lstat(target)
+	if lerr != nil || !linfo.Mode().IsRegular() {
+		t.Fatalf("expected regular file at target, got mode=%v err=%v", linfo.Mode(), lerr)
+	}
+	victimData, vErr := os.ReadFile(filepath.Clean(victim))
+	if vErr != nil || string(victimData) != "untouched" {
+		t.Fatalf("victim altered: %q err=%v", victimData, vErr)
 	}
 }
 
