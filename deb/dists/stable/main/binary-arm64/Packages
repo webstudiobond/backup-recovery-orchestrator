@@ -1,15 +1,15 @@
 Package: bro
-Version: 0.7.0
+Version: 0.7.5
 Architecture: arm64
 Maintainer: underhax <https://github.com/underhax>
 Installed-Size: 4053
 Pre-Depends: lvm2
 Depends: systemd, lvm2, docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin, tar, zstd, mount, passwd
-Filename: pool/main/bro_0.7.0_arm64.deb
-Size: 1675526
-MD5sum: 0a00c4489fa1a17918b7a51e7028f310
-SHA1: 669e3a4ab2e34918fc7178dc3824ca346e91819b
-SHA256: 5a0a10a4af1781bd7702b661ed0e3fd24f6b20021336b1b5ee672a21dbae6c83
+Filename: pool/main/bro_0.7.5_arm64.deb
+Size: 1680750
+MD5sum: 038d63735a8e72773c091c0917a2cae3
+SHA1: dc352a20fc396e6d780f13dc56f1a9aa13117af7
+SHA256: 344f0b57764a4e7cf4e611d497e756a940d1e180ddf5bf0545150061a839cec4
 Section: admin
 Priority: optional
 Homepage: https://github.com/webstudiobond/backup-recovery-orchestrator
