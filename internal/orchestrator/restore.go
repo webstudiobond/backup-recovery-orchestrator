@@ -107,6 +107,9 @@ func (o *Orchestrator) Restore(ctx context.Context, bundle *validator.Bundle, op
 	if planErr != nil {
 		return planErr
 	}
+	if preflightErr := o.verifyReverseProxyHostPrereqs(ctx, plan.steps, plan.reverseProxySel, reverseProxyStack); preflightErr != nil {
+		return preflightErr
+	}
 
 	userStatus, userErr := o.SysUser.EnsureUser(ctx, stack.User, stack.StackDir, opts.DryRun)
 	if userErr != nil {

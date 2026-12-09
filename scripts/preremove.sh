@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 SERVICE_NAME="bro-full.service"
 TIMER_NAME="bro-full.timer"

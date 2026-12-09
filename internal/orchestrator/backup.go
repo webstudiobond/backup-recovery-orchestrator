@@ -46,6 +46,7 @@ func (o *Orchestrator) Backup(ctx context.Context, bundle *validator.Bundle, opt
 
 	if opts.DryRun {
 		printBackupDryRun(out, rawBundle, targets, opts.NoSync)
+		o.warnBackupHostAccountDrift(ctx, out, targets)
 		if len(opts.Stacks) == 0 {
 			return o.SelfBackup(ctx, bundle, &SelfBackupOptions{
 				Out:    out,
@@ -55,6 +56,8 @@ func (o *Orchestrator) Backup(ctx context.Context, bundle *validator.Bundle, opt
 		}
 		return nil
 	}
+
+	o.warnBackupHostAccountDrift(ctx, out, targets)
 
 	if err := pruneStaleWorkDirs(backupWorkDir(rawBundle.Global.BackupRoot)); err != nil {
 		return fmt.Errorf("prepare backup work directory: %w", err)

@@ -30,12 +30,22 @@ func TestValidateStackConfig(t *testing.T) {
 		{
 			name:    "invalid user name format",
 			modify:  func(c *config.StackConfig) { c.User.Name = "" },
-			wantErr: "validate user name",
+			wantErr: "validate stack user",
 		},
 		{
 			name:    "numeric user name rejected",
 			modify:  func(c *config.StackConfig) { c.User.Name = "0" },
-			wantErr: "must not start with a digit",
+			wantErr: "must start with a lowercase ASCII letter",
+		},
+		{
+			name:    "uppercase user name rejected",
+			modify:  func(c *config.StackConfig) { c.User.Name = "AppUser" },
+			wantErr: "lowercase ASCII letter",
+		},
+		{
+			name:    "dot in user name rejected",
+			modify:  func(c *config.StackConfig) { c.User.Name = "app.user" },
+			wantErr: "disallowed character",
 		},
 		{
 			name:    "reserved root user name rejected",
@@ -50,17 +60,47 @@ func TestValidateStackConfig(t *testing.T) {
 		{
 			name:    "zero user uid rejected",
 			modify:  func(c *config.StackConfig) { c.User.UID = 0 },
-			wantErr: "uid and gid must be greater than zero",
+			wantErr: "user uid 0 must be between 1000 and 59999",
+		},
+		{
+			name:    "low user uid rejected",
+			modify:  func(c *config.StackConfig) { c.User.UID = 999 },
+			wantErr: "user uid 999 must be between 1000 and 59999",
+		},
+		{
+			name:    "high user uid rejected",
+			modify:  func(c *config.StackConfig) { c.User.UID = 60000 },
+			wantErr: "user uid 60000 must be between 1000 and 59999",
 		},
 		{
 			name:    "zero user gid rejected",
 			modify:  func(c *config.StackConfig) { c.User.GID = 0 },
-			wantErr: "uid and gid must be greater than zero",
+			wantErr: "user gid 0 must be between 1000 and 59999",
+		},
+		{
+			name:    "low user gid rejected",
+			modify:  func(c *config.StackConfig) { c.User.GID = 999 },
+			wantErr: "user gid 999 must be between 1000 and 59999",
+		},
+		{
+			name:    "high user gid rejected",
+			modify:  func(c *config.StackConfig) { c.User.GID = 60000 },
+			wantErr: "user gid 60000 must be between 1000 and 59999",
 		},
 		{
 			name:    "relative stack_dir path",
 			modify:  func(c *config.StackConfig) { c.StackDir = "opt/service" },
 			wantErr: "stack_dir",
+		},
+		{
+			name:    "root stack_dir rejected",
+			modify:  func(c *config.StackConfig) { c.StackDir = "/" },
+			wantErr: "filesystem root",
+		},
+		{
+			name:    "non-clean stack_dir rejected",
+			modify:  func(c *config.StackConfig) { c.StackDir = "/opt/service/" },
+			wantErr: "clean canonical path",
 		},
 		{
 			name:    "relative compose_file path",

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 REPO="webstudiobond/backup-recovery-orchestrator"
 BIN_NAME="bro"

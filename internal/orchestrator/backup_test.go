@@ -585,23 +585,21 @@ func TestBackupSnapshotSanitizerWarnings(t *testing.T) {
 	stack := &bundle.Stacks[0]
 	filesOut := filepath.Join(root, "warn-files.tar.zst")
 
+	poisonedTar, err := makeWarnOrchTarBytes()
+	if err != nil {
+		t.Fatalf("build tar with non-restorable entry: %v", err)
+	}
+
 	var warnBuf bytes.Buffer
-	warnRunner := &fakeOrchRunner{
+	baseRunner := &fakeOrchRunner{
 		snapMount: bundle.Global.LVM.MountPoint,
 		stackName: stackName,
 	}
-	warnRunner.onRun = func(spec *cmdexec.Spec) error {
-		if spec.Name == cmdexec.BinTar && spec.Stdout != nil {
-			poisoned, makeErr := makeWarnOrchTarBytes()
-			if makeErr != nil {
-				return makeErr
-			}
-			_, wErr := spec.Stdout.Write(poisoned)
-			return wErr
-		}
-		return nil
-	}
-	warnOrch := newTestOrchestrator(warnRunner, pPath, gPath, nil)
+	warnOrch := newTestOrchestrator(baseRunner, pPath, gPath, nil)
+	warnOrch.Archive = archive.NewEngine(&cannedTarRunner{
+		fallback: baseRunner,
+		payload:  poisonedTar,
+	})
 	if err := warnOrch.LVM.CreateSnapshot(ctx, &stack.LVM); err != nil {
 		t.Fatalf("CreateSnapshot: %v", err)
 	}
@@ -611,6 +609,23 @@ func TestBackupSnapshotSanitizerWarnings(t *testing.T) {
 	if !strings.Contains(warnBuf.String(), "[backup-warn] stack="+stackName) {
 		t.Fatalf("expected [backup-warn] log in output, got:\n%s", warnBuf.String())
 	}
+}
+
+type cannedTarRunner struct {
+	fallback *fakeOrchRunner
+	payload  []byte
+}
+
+func (r *cannedTarRunner) Run(ctx context.Context, spec *cmdexec.Spec) error {
+	if spec.Name == cmdexec.BinTar && spec.Stdout != nil {
+		_, err := spec.Stdout.Write(r.payload)
+		return err
+	}
+	return r.fallback.Run(ctx, spec)
+}
+
+func (r *cannedTarRunner) Output(ctx context.Context, spec *cmdexec.Spec) ([]byte, error) {
+	return r.fallback.Output(ctx, spec)
 }
 
 func makeWarnOrchTarBytes() ([]byte, error) {

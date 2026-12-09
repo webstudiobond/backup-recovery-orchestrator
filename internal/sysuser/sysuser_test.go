@@ -120,13 +120,36 @@ func TestEnsureUserExistingAndCreate(t *testing.T) {
 		if len(runner.calls) != 2 {
 			t.Fatalf("expected 2 commands (groupadd, useradd), got %+v", runner.calls)
 		}
-		if !slices.Equal(runner.calls[0], []string{"groupadd", "-g", "1015", target.Name}) {
+		if !slices.Equal(runner.calls[0], []string{cmdexec.BinGroupadd, "-g", "1015", "--", target.Name}) {
 			t.Fatalf("unexpected groupadd call: %+v", runner.calls[0])
 		}
-		if !slices.Equal(runner.calls[1], []string{"useradd", "-u", "1015", "-g", "1015", "-M", "-d", homePath, "-s", "/usr/sbin/nologin", target.Name}) {
+		if !slices.Equal(runner.calls[1], []string{cmdexec.BinUseradd, "-u", "1015", "-g", "1015", "-M", "-d", homePath, "-s", "/usr/sbin/nologin", "--", target.Name}) {
 			t.Fatalf("unexpected useradd call: %+v", runner.calls[1])
 		}
 	})
+}
+
+func TestEnsureUserCreateUnequalIDs(t *testing.T) {
+	t.Parallel()
+
+	pPath, gPath := writeAccountFiles(t)
+	runner := &fakeSysRunner{}
+	mgr := &Manager{Runner: runner, PasswdPath: pPath, GroupPath: gPath}
+
+	target := config.UserConfig{Name: "app-unequal", UID: 1000, GID: 59999}
+	status, err := mgr.EnsureUser(context.Background(), target, "/srv/app-unequal", false)
+	if err != nil || status != StatusCreated {
+		t.Fatalf("expected created status, got %q err=%v", status, err)
+	}
+	if len(runner.calls) != 2 {
+		t.Fatalf("expected 2 commands, got %+v", runner.calls)
+	}
+	if !slices.Equal(runner.calls[0], []string{cmdexec.BinGroupadd, "-g", "59999", "--", target.Name}) {
+		t.Fatalf("unexpected groupadd call: %+v", runner.calls[0])
+	}
+	if !slices.Equal(runner.calls[1], []string{cmdexec.BinUseradd, "-u", "1000", "-g", "59999", "-M", "-d", "/srv/app-unequal", "-s", "/usr/sbin/nologin", "--", target.Name}) {
+		t.Fatalf("unexpected useradd call: %+v", runner.calls[1])
+	}
 }
 
 func TestEnsureUserConflicts(t *testing.T) {
@@ -137,24 +160,26 @@ func TestEnsureUserConflicts(t *testing.T) {
 	mgr := &Manager{Runner: &fakeSysRunner{}, PasswdPath: pPath, GroupPath: gPath}
 
 	cases := []struct {
-		name        string
-		errContains string
-		user        config.UserConfig
+		name           string
+		errContains    string
+		errNotContains string
+		user           config.UserConfig
 	}{
 		{
-			name:        "name exists with wrong uid",
-			user:        config.UserConfig{Name: "app-alpha", UID: 1999, GID: 1010},
-			errContains: "uid/gid conflict",
+			name:           "name exists with wrong uid",
+			user:           config.UserConfig{Name: "app-alpha", UID: 1999, GID: 1010},
+			errContains:    "configured uid=1999 gid=1010",
+			errNotContains: "manifest requires",
 		},
 		{
 			name:        "uid already owned by another user",
 			user:        config.UserConfig{Name: "newapp", UID: 1020, GID: 1099},
-			errContains: "already assigned to user",
+			errContains: "choose a free uid in the stack configuration",
 		},
 		{
 			name:        "gid already owned by another group",
 			user:        config.UserConfig{Name: "newapp", UID: 1099, GID: 1020},
-			errContains: "already assigned to group",
+			errContains: "choose a free gid in the stack configuration",
 		},
 	}
 
@@ -164,6 +189,9 @@ func TestEnsureUserConflicts(t *testing.T) {
 			_, err := mgr.EnsureUser(ctx, tc.user, "/home/"+tc.user.Name, false)
 			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 				t.Fatalf("expected error containing %q, got %v", tc.errContains, err)
+			}
+			if tc.errNotContains != "" && strings.Contains(err.Error(), tc.errNotContains) {
+				t.Fatalf("unexpected substring %q in error %q", tc.errNotContains, err.Error())
 			}
 		})
 	}
@@ -196,10 +224,10 @@ func TestLoadAndValidateAccountErrors(t *testing.T) {
 		{
 			name:          "empty_user_name",
 			ctx:           context.Background(),
-			user:          config.UserConfig{Name: "  ", UID: 1050, GID: 1050},
+			user:          config.UserConfig{Name: "", UID: 1050, GID: 1050},
 			passwdPath:    pPath,
 			groupPath:     gPath,
-			errContains:   "target user name must not be empty",
+			errContains:   "user name must not be empty",
 			keepEmptyName: true,
 		},
 		{
@@ -303,6 +331,19 @@ func TestProvisionAccountErrors(t *testing.T) {
 			t.Fatalf("expected create user error, got %v", err)
 		}
 	})
+
+	t.Run("unsafe_home_dir_rejected_before_groupadd", func(t *testing.T) {
+		t.Parallel()
+		runner := &fakeSysRunner{}
+		mgr := &Manager{Runner: runner, PasswdPath: pPath, GroupPath: gPath}
+		status, err := mgr.provisionAccount(ctx, target, "srv/app-fail")
+		if err == nil || !strings.Contains(err.Error(), "validate home directory") {
+			t.Fatalf("expected home directory validation error, got %v", err)
+		}
+		if status != "" || len(runner.calls) != 0 {
+			t.Fatalf("expected empty status and zero commands, got status=%q calls=%+v", status, runner.calls)
+		}
+	})
 }
 
 func TestVerifyExistingUser(t *testing.T) {
@@ -345,6 +386,130 @@ func TestVerifyExistingUser(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("unexpected VerifyExistingUser error: %v", err)
+			}
+		})
+	}
+}
+
+func TestAccountAndHomeDirValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	pPath, gPath := writeAccountFiles(t)
+
+	invalidAccounts := []struct {
+		name        string
+		errContains string
+		user        config.UserConfig
+	}{
+		{
+			name:        "uppercase account rejected",
+			user:        config.UserConfig{Name: "BadUser", UID: 1050, GID: 1050},
+			errContains: "lowercase ASCII letter",
+		},
+		{
+			name:        "leading hyphen account rejected",
+			user:        config.UserConfig{Name: "-dash", UID: 1050, GID: 1050},
+			errContains: "validate target account",
+		},
+		{
+			name:        "reserved root rejected",
+			user:        config.UserConfig{Name: "root", UID: 1050, GID: 1050},
+			errContains: "is reserved",
+		},
+		{
+			name:        "reserved stack rejected",
+			user:        config.UserConfig{Name: "stack", UID: 1050, GID: 1050},
+			errContains: "is reserved",
+		},
+		{
+			name:        "uid below 1000 rejected",
+			user:        config.UserConfig{Name: "lowuid", UID: 999, GID: 1050},
+			errContains: "user uid 999 must be between 1000 and 59999",
+		},
+		{
+			name:        "gid above 59999 rejected",
+			user:        config.UserConfig{Name: "highgid", UID: 1050, GID: 60000},
+			errContains: "user gid 60000 must be between 1000 and 59999",
+		},
+	}
+
+	for _, tc := range invalidAccounts {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &fakeSysRunner{}
+			mgr := &Manager{Runner: runner, PasswdPath: pPath, GroupPath: gPath}
+
+			if err := mgr.VerifyExistingUser(ctx, tc.user); err == nil || !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("VerifyExistingUser: expected %q, got %v", tc.errContains, err)
+			}
+			if _, err := mgr.EnsureUser(ctx, tc.user, "/srv/valid", false); err == nil || !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("EnsureUser: expected %q, got %v", tc.errContains, err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("expected zero commands on invalid account, got %+v", runner.calls)
+			}
+		})
+	}
+
+	invalidHomes := []struct {
+		name        string
+		homeDir     string
+		errContains string
+		user        config.UserConfig
+		dryRun      bool
+	}{
+		{
+			name:        "empty homeDir rejected",
+			homeDir:     "",
+			errContains: "must not be empty",
+			user:        config.UserConfig{Name: "absent-a", UID: 1051, GID: 1051},
+		},
+		{
+			name:        "relative homeDir rejected",
+			homeDir:     "srv/absent-b",
+			errContains: "must be an absolute path",
+			user:        config.UserConfig{Name: "absent-b", UID: 1052, GID: 1052},
+		},
+		{
+			name:        "non-clean homeDir rejected",
+			homeDir:     "/srv/absent-c/",
+			errContains: "must be a clean canonical path",
+			user:        config.UserConfig{Name: "absent-c", UID: 1053, GID: 1053},
+		},
+		{
+			name:        "root homeDir rejected",
+			homeDir:     "/",
+			errContains: "must not be filesystem root",
+			user:        config.UserConfig{Name: "absent-d", UID: 1054, GID: 1054},
+		},
+		{
+			name:        "control char homeDir rejected",
+			homeDir:     "/srv/absent\ne",
+			errContains: "contains control character",
+			user:        config.UserConfig{Name: "absent-e", UID: 1055, GID: 1055},
+		},
+		{
+			name:        "dry-run fails on invalid homeDir before provisioning",
+			homeDir:     "relative/dry",
+			errContains: "validate home directory",
+			user:        config.UserConfig{Name: "absent-dry", UID: 1056, GID: 1056},
+			dryRun:      true,
+		},
+	}
+
+	for _, tc := range invalidHomes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &fakeSysRunner{}
+			mgr := &Manager{Runner: runner, PasswdPath: pPath, GroupPath: gPath}
+
+			_, err := mgr.EnsureUser(ctx, tc.user, tc.homeDir, tc.dryRun)
+			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("expected error containing %q, got %v", tc.errContains, err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("expected zero commands on invalid homeDir, got %+v", runner.calls)
 			}
 		})
 	}

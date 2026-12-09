@@ -71,6 +71,12 @@ func TestRestoreReverseProxyRollbackOnInvalidConfig(t *testing.T) {
 	}
 
 	bundle.Stacks[1].User = config.UserConfig{Name: "reverseproxy", UID: 1005, GID: 1005}
+	if err := os.WriteFile(pPath, []byte(stackName+":x:1010:1010::/home/"+stackName+":/usr/sbin/nologin\nreverseproxy:x:1005:1005::/home/edge-proxy:/usr/sbin/nologin\n"), 0o600); err != nil {
+		t.Fatalf("update accounts: %v", err)
+	}
+	if err := os.WriteFile(gPath, []byte(stackName+":x:1010:\nreverseproxy:x:1005:\n"), 0o600); err != nil {
+		t.Fatalf("update groups: %v", err)
+	}
 	bundle.Stacks[1].DAC = []config.DACRule{
 		{Path: "data/conf.d", Owner: "root:reverseproxy", DirMode: "0750", FileMode: "0640", Recursive: true},
 		{Path: "data/tls-certs", Owner: "stack:stack", DirMode: "0750", FileMode: "0640", Recursive: true},

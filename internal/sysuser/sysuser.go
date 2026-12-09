@@ -3,13 +3,13 @@ package sysuser
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/account"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/safepath"
 )
 
 const (
@@ -63,6 +63,9 @@ func (m *Manager) EnsureUser(ctx context.Context, target config.UserConfig, home
 	if err != nil {
 		return "", err
 	}
+	if err := safepath.ValidateAbsDir(homeDir, "home directory"); err != nil {
+		return "", fmt.Errorf("validate home directory: %w", err)
+	}
 	if matched {
 		return StatusExisting, nil
 	}
@@ -77,8 +80,8 @@ func (m *Manager) loadAndValidateAccount(ctx context.Context, target config.User
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("context canceled before checking user %q: %w", target.Name, err)
 	}
-	if strings.TrimSpace(target.Name) == "" {
-		return false, errors.New("target user name must not be empty")
+	if err := account.Validate(target.Name, target.UID, target.GID); err != nil {
+		return false, fmt.Errorf("validate target account: %w", err)
 	}
 
 	users, err := parsePasswd(m.passwdPath())
@@ -103,7 +106,7 @@ func validateAccountState(target config.UserConfig, users []passwdEntry, groups 
 		}
 		if existingUser.uid != target.UID || existingUser.gid != target.GID || existingGroup.gid != target.GID {
 			return false, fmt.Errorf(
-				"uid/gid conflict for %q: found uid=%d gid=%d (group gid=%d), manifest requires uid=%d gid=%d",
+				"uid/gid conflict for %q: found uid=%d gid=%d (group gid=%d), configured uid=%d gid=%d",
 				target.Name, existingUser.uid, existingUser.gid, existingGroup.gid, target.UID, target.GID,
 			)
 		}
@@ -111,28 +114,31 @@ func validateAccountState(target config.UserConfig, users []passwdEntry, groups 
 	}
 
 	if uidOwner, taken := findUserByUID(users, target.UID); taken {
-		return false, fmt.Errorf("uid %d required by %q is already assigned to user %q", target.UID, target.Name, uidOwner.name)
+		return false, fmt.Errorf("uid %d required by %q is already assigned to user %q; choose a free uid in the stack configuration", target.UID, target.Name, uidOwner.name)
 	}
 	if gidOwner, taken := findGroupByGID(groups, target.GID); taken {
-		return false, fmt.Errorf("gid %d required by %q is already assigned to group %q", target.GID, target.Name, gidOwner.name)
+		return false, fmt.Errorf("gid %d required by %q is already assigned to group %q; choose a free gid in the stack configuration", target.GID, target.Name, gidOwner.name)
 	}
 	return false, nil
 }
 
 func (m *Manager) provisionAccount(ctx context.Context, target config.UserConfig, homeDir string) (Status, error) {
+	if err := safepath.ValidateAbsDir(homeDir, "home directory"); err != nil {
+		return "", fmt.Errorf("validate home directory: %w", err)
+	}
 	gidStr := strconv.FormatUint(uint64(target.GID), 10)
 	uidStr := strconv.FormatUint(uint64(target.UID), 10)
 
 	if err := m.Runner.Run(ctx, &cmdexec.Spec{
 		Name: cmdexec.BinGroupadd,
-		Args: []string{"-g", gidStr, target.Name},
+		Args: []string{"-g", gidStr, "--", target.Name},
 	}); err != nil {
 		return "", fmt.Errorf("create group %q (%s): %w", target.Name, gidStr, err)
 	}
 
 	if err := m.Runner.Run(ctx, &cmdexec.Spec{
 		Name: cmdexec.BinUseradd,
-		Args: []string{"-u", uidStr, "-g", gidStr, "-M", "-d", homeDir, "-s", "/usr/sbin/nologin", target.Name},
+		Args: []string{"-u", uidStr, "-g", gidStr, "-M", "-d", homeDir, "-s", "/usr/sbin/nologin", "--", target.Name},
 	}); err != nil {
 		return "", fmt.Errorf("create user %q (%s:%s): %w", target.Name, uidStr, gidStr, err)
 	}

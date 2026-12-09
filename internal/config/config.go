@@ -277,7 +277,7 @@ func (b *Bundle) StackByName(name string) (StackConfig, bool) {
 	return StackConfig{}, false
 }
 
-// ReverseProxyStack returns the resolved stack configuration named by Global.ReverseProxyStack, or nil when disabled or absent.
+// ReverseProxyStack returns the resolved stack configuration named by Global.ReverseProxyStack, or nil when absent.
 func (b *Bundle) ReverseProxyStack() *StackConfig {
 	if b.Global.ReverseProxyStack == "" {
 		return nil

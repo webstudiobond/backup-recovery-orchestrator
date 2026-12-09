@@ -101,6 +101,9 @@ func validateBundleStacks(bundle *config.Bundle, knownDests map[string]struct{})
 		}
 		seenNames[stack.Name] = struct{}{}
 	}
+	if err := validateCrossStackIdentities(bundle.Stacks); err != nil {
+		return err
+	}
 
 	if err := reverseproxy.ValidateBundle(&bundle.Global, bundle.Stacks); err != nil {
 		return fmt.Errorf("validate reverse proxy bundle: %w", err)

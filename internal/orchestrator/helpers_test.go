@@ -311,10 +311,12 @@ func writeFakeAccounts(t *testing.T, root, stackName string) (pPath, gPath strin
 	t.Helper()
 	pPath = filepath.Join(root, "accounts")
 	gPath = filepath.Join(root, "groups")
-	if err := os.WriteFile(pPath, []byte(stackName+":x:1010:1010::/home/"+stackName+":/usr/sbin/nologin\n"), 0o600); err != nil {
+	usersContent := stackName + ":x:1010:1010::/home/" + stackName + ":/usr/sbin/nologin\nproxyuser:x:1001:1001::/home/edge-proxy:/usr/sbin/nologin\n"
+	groupsContent := stackName + ":x:1010:\nproxyuser:x:1001:\n"
+	if err := os.WriteFile(pPath, []byte(usersContent), 0o600); err != nil {
 		t.Fatalf("write accounts: %v", err)
 	}
-	if err := os.WriteFile(gPath, []byte(stackName+":x:1010:\n"), 0o600); err != nil {
+	if err := os.WriteFile(gPath, []byte(groupsContent), 0o600); err != nil {
 		t.Fatalf("write groups: %v", err)
 	}
 	return pPath, gPath

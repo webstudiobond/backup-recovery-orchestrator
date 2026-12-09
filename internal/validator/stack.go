@@ -1,10 +1,10 @@
 package validator
 
 import (
-	"errors"
 	"fmt"
 	"path/filepath"
 
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/account"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/dac"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/database"
@@ -12,6 +12,7 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/identifier"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/lvm"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/reverseproxy"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/safepath"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/storage"
 )
 
@@ -61,20 +62,11 @@ func validateStackIdentityAndPaths(cfg *config.StackConfig) error {
 	if cfg.Name == config.ReservedSelfBackupName {
 		return fmt.Errorf("stack name %q is reserved for selfbackup", cfg.Name)
 	}
-	if err := identifier.Validate(cfg.User.Name, "user name"); err != nil {
-		return fmt.Errorf("validate user name: %w", err)
+	if err := account.Validate(cfg.User.Name, cfg.User.UID, cfg.User.GID); err != nil {
+		return fmt.Errorf("validate stack user: %w", err)
 	}
-	if cfg.User.Name[0] >= '0' && cfg.User.Name[0] <= '9' {
-		return fmt.Errorf("user name %q must not start with a digit", cfg.User.Name)
-	}
-	if cfg.User.Name == "root" || cfg.User.Name == "stack" {
-		return fmt.Errorf("user name %q is reserved", cfg.User.Name)
-	}
-	if cfg.User.UID == 0 || cfg.User.GID == 0 {
-		return errors.New("user uid and gid must be greater than zero")
-	}
-	if !filepath.IsAbs(cfg.StackDir) {
-		return fmt.Errorf("stack_dir %q must be an absolute path", cfg.StackDir)
+	if err := safepath.ValidateAbsDir(cfg.StackDir, "stack_dir"); err != nil {
+		return fmt.Errorf("validate stack_dir: %w", err)
 	}
 	if !filepath.IsAbs(cfg.ComposeFile) {
 		return fmt.Errorf("compose_file %q must be an absolute path", cfg.ComposeFile)
