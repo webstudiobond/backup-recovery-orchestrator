@@ -207,28 +207,6 @@ func TestRunStepDockerErrors(t *testing.T) {
 	}
 }
 
-func TestWaitForFileDefaultsAndErrors(t *testing.T) {
-	t.Parallel()
-
-	runner := &Runner{
-		Docker:       docker.NewClient(&recordedDocker{}),
-		PollInterval: 0,
-	}
-
-	tmpFile := filepath.Join(t.TempDir(), "ready")
-	if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
-		t.Fatalf("write temp: %v", err)
-	}
-
-	if err := runner.waitForFile(context.Background(), tmpFile, time.Second); err != nil {
-		t.Fatalf("expected waitForFile to succeed with default poll interval, got %v", err)
-	}
-
-	if err := runner.waitForFile(context.Background(), tmpFile, 0); err == nil {
-		t.Fatal("expected error on non-positive timeout")
-	}
-}
-
 func TestRemovePathMockErrors(t *testing.T) {
 	origAbs := filepathAbs
 	origOpenRoot := openRoot

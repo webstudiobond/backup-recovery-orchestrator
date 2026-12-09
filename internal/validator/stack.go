@@ -49,7 +49,7 @@ func validateStackConfig(cfg *config.StackConfig, knownDests map[string]struct{}
 	if err := database.ValidateDatabases(cfg.Databases); err != nil {
 		return fmt.Errorf("validate databases: %w", err)
 	}
-	if err := hooks.ValidateHooks(&cfg.Hooks); err != nil {
+	if err := hooks.ValidateHooks(cfg.StackDir, &cfg.Hooks); err != nil {
 		return fmt.Errorf("validate hooks: %w", err)
 	}
 	return validateRestoreSteps(cfg.RestoreSteps, cfg.Databases)

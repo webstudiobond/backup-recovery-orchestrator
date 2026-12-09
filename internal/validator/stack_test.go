@@ -160,6 +160,13 @@ func TestValidateStackConfig(t *testing.T) {
 			wantErr: "validate hooks",
 		},
 		{
+			name: "hook path outside stack_dir",
+			modify: func(c *config.StackConfig) {
+				c.Hooks.PreSnapshot = []config.HookStep{{Action: "remove_path", Path: "/var/lib/escape"}}
+			},
+			wantErr: "validate hooks",
+		},
+		{
 			name:    "restore steps error",
 			modify:  func(c *config.StackConfig) { c.RestoreSteps = []config.RestoreStep{{Action: "drop_all"}} },
 			wantErr: "unsupported action",

@@ -46,6 +46,18 @@ func mockFailingRootLstat(_ *os.Root, _ string) (os.FileInfo, error) {
 	return nil, errors.New("simulated root lstat error")
 }
 
+func writeWaitFile(t *testing.T, dir string, elems ...string) string {
+	t.Helper()
+	path := filepath.Join(append([]string{dir}, elems...)...)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir %q: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write %q: %v", path, err)
+	}
+	return path
+}
+
 func assertFilesExist(t *testing.T, paths ...string) {
 	t.Helper()
 	for _, p := range paths {

@@ -79,7 +79,7 @@ func (r *Runner) runStep(ctx context.Context, stackDir, composeFile string, step
 		}
 		return nil
 	case hookActionWaitForFile:
-		return r.waitForFile(ctx, step.Path, time.Duration(step.TimeoutSec)*time.Second)
+		return r.waitForFile(ctx, stackDir, step.Path, time.Duration(step.TimeoutSec)*time.Second)
 	case hookActionComposeExec:
 		if err := r.Docker.Exec(ctx, composeFile, step.Service, nil, step.Command, nil, nil); err != nil {
 			return fmt.Errorf("compose exec: %w", err)
@@ -95,19 +95,27 @@ func (r *Runner) runStep(ctx context.Context, stackDir, composeFile string, step
 	}
 }
 
-func removePathWithinStack(stackDir, targetPath string) error {
-	absRoot, err := filepathAbs(filepath.Clean(stackDir))
+func resolvePathWithinStack(stackDir, action, targetPath string) (absRoot, relPath string, err error) {
+	absRoot, err = filepathAbs(filepath.Clean(stackDir))
 	if err != nil {
-		return fmt.Errorf("resolve stack_dir %q: %w", stackDir, err)
+		return "", "", fmt.Errorf("resolve stack_dir %q: %w", stackDir, err)
 	}
 	absTarget, targetErr := filepathAbs(filepath.Clean(targetPath))
 	if targetErr != nil {
-		return fmt.Errorf("resolve remove_path %q: %w", targetPath, targetErr)
+		return "", "", fmt.Errorf("resolve %s %q: %w", action, targetPath, targetErr)
 	}
 
-	rel, relErr := filepath.Rel(absRoot, absTarget)
-	if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("refusing to remove %q outside stack_dir %q", targetPath, stackDir)
+	relPath, relErr := filepath.Rel(absRoot, absTarget)
+	if relErr != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("refusing %s %q outside stack_dir %q", action, targetPath, stackDir)
+	}
+	return absRoot, relPath, nil
+}
+
+func removePathWithinStack(stackDir, targetPath string) error {
+	absRoot, rel, err := resolvePathWithinStack(stackDir, hookActionRemovePath, targetPath)
+	if err != nil {
+		return err
 	}
 
 	root, openErr := openRoot(absRoot)
@@ -118,7 +126,7 @@ func removePathWithinStack(stackDir, targetPath string) error {
 		return fmt.Errorf("open stack_dir %q: %w", absRoot, openErr)
 	}
 
-	rmErr := removeSubpathInRoot(root, rel, absTarget, targetPath)
+	rmErr := removeSubpathInRoot(root, rel, filepath.Join(absRoot, rel), targetPath)
 	closeErr := rootClose(root)
 	if closeErr != nil {
 		return errors.Join(rmErr, fmt.Errorf("close stack_dir %q: %w", absRoot, closeErr))
@@ -229,34 +237,4 @@ func openVerifiedChildDirFallback(parent *os.Root, seg string, lstatInfo fs.File
 		return nil, false, errors.Join(fmt.Errorf("concurrent path replacement detected at %q in remove_path %q", seg, origTarget), rootClose(child))
 	}
 	return child, true, nil
-}
-
-func (r *Runner) waitForFile(ctx context.Context, path string, timeout time.Duration) error {
-	if timeout <= 0 {
-		return errors.New("wait_for_file timeout must be positive")
-	}
-
-	interval := r.PollInterval
-	if interval <= 0 {
-		interval = defaultWaitPollInterval
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	cleanPath := filepath.Clean(path)
-	for {
-		info, err := os.Stat(cleanPath)
-		if err == nil && !info.IsDir() {
-			return nil
-		}
-
-		timer := time.NewTimer(interval)
-		select {
-		case <-waitCtx.Done():
-			timer.Stop()
-			return fmt.Errorf("timed out waiting for %q after %s: %w", cleanPath, timeout, waitCtx.Err())
-		case <-timer.C:
-		}
-	}
 }
