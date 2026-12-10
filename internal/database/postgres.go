@@ -18,29 +18,11 @@ exec `+execBin+` "$@"`)
 }
 
 func (e *Engine) dumpPostgres(ctx context.Context, composeFile string, db *config.DatabaseConfig, stdout io.Writer) error {
-	return e.execWithSecrets(ctx, composeFile, db, buildPostgresContainerScript("--no-owner --no-acl", "pg_dump"), func() []string {
-		return buildPostgresDirectArgs("pg_dump", db.Host, db.DBUser, db.DBName, "--no-owner", "--no-acl")
-	}, nil, stdout)
+	script := buildPostgresContainerScript("--no-owner --no-acl", "pg_dump")
+	return e.execWithSecrets(ctx, composeFile, db, script, nil, stdout)
 }
 
 func (e *Engine) importPostgres(ctx context.Context, composeFile string, db *config.DatabaseConfig, stdin io.Reader) error {
-	return e.execWithSecrets(ctx, composeFile, db, buildPostgresContainerScript("-v ON_ERROR_STOP=1", "psql"), func() []string {
-		return buildPostgresDirectArgs("psql", db.Host, db.DBUser, db.DBName, "-v", "ON_ERROR_STOP=1")
-	}, stdin, nil)
-}
-
-func buildPostgresDirectArgs(bin, host, dbUser, dbName string, extra ...string) []string {
-	args := make([]string, 0, 7+len(extra))
-	args = append(args, bin)
-	if host != "" {
-		args = append(args, "-h", host)
-	}
-	if dbUser != "" {
-		args = append(args, "-U", dbUser)
-	}
-	if dbName != "" {
-		args = append(args, "-d", dbName)
-	}
-	args = append(args, extra...)
-	return args
+	script := buildPostgresContainerScript("-v ON_ERROR_STOP=1", "psql")
+	return e.execWithSecrets(ctx, composeFile, db, script, stdin, nil)
 }

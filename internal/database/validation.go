@@ -9,7 +9,7 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/identifier"
 )
 
-// ValidateDatabases verifies unique identifiers, registered drivers, service names, and secret source configurations.
+// ValidateDatabases verifies unique identifiers, registered drivers, service names, and the secret files each driver mandates.
 func ValidateDatabases(databases []config.DatabaseConfig) error {
 	seen := make(map[string]struct{}, len(databases))
 	for i := range databases {
@@ -33,11 +33,19 @@ func ValidateDatabases(databases []config.DatabaseConfig) error {
 }
 
 func validateDatabaseDriver(db *config.DatabaseConfig) error {
-	if _, supported := databaseDrivers[db.Driver]; !supported {
+	ops, supported := databaseDrivers[db.Driver]
+	if !supported {
 		return fmt.Errorf("database %q has unsupported driver %q", db.ID, db.Driver)
 	}
-	if strings.TrimSpace(db.Service) == "" {
-		return fmt.Errorf("database %q requires service for driver %q", db.ID, db.Driver)
+	if err := identifier.Validate(db.Service, "service"); err != nil {
+		return fmt.Errorf("database %q service: %w", db.ID, err)
+	}
+
+	switch {
+	case ops.usesSecrets && db.Secrets == nil:
+		return fmt.Errorf("database %q with driver %q requires the secrets block", db.ID, db.Driver)
+	case !ops.usesSecrets && db.Secrets != nil:
+		return fmt.Errorf("database %q with driver %q must not define the secrets block", db.ID, db.Driver)
 	}
 	return nil
 }
@@ -45,9 +53,6 @@ func validateDatabaseDriver(db *config.DatabaseConfig) error {
 func validateDBSecrets(dbID string, secrets *config.DBSecretsConfig) error {
 	if secrets == nil {
 		return nil
-	}
-	if secrets.PasswordFile == "" && secrets.UserFile == "" && secrets.DBFile == "" {
-		return fmt.Errorf("database %q secrets block must define at least one secret file path", dbID)
 	}
 	for _, entry := range []struct {
 		field string
@@ -58,7 +63,7 @@ func validateDBSecrets(dbID string, secrets *config.DBSecretsConfig) error {
 		{field: "password_file", value: secrets.PasswordFile},
 	} {
 		if entry.value == "" {
-			continue
+			return fmt.Errorf("database %q secrets.%s is required", dbID, entry.field)
 		}
 		if err := validateContainerSecretPath(dbID, entry.field, entry.value); err != nil {
 			return err

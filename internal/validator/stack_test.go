@@ -103,9 +103,11 @@ func TestValidateStackConfig(t *testing.T) {
 			wantErr: "clean canonical path",
 		},
 		{
-			name:    "relative compose_file path",
-			modify:  func(c *config.StackConfig) { c.ComposeFile = "docker-compose.yml" },
-			wantErr: "compose_file",
+			name: "credential database without secrets",
+			modify: func(c *config.StackConfig) {
+				c.Databases = []config.DatabaseConfig{{ID: "orphan", Driver: "mariadb", Service: "db"}}
+			},
+			wantErr: "requires the secrets block",
 		},
 		{
 			name:    "invalid zstd level in stack",
@@ -170,6 +172,13 @@ func TestValidateStackConfig(t *testing.T) {
 			name:    "restore steps error",
 			modify:  func(c *config.StackConfig) { c.RestoreSteps = []config.RestoreStep{{Action: "drop_all"}} },
 			wantErr: "unsupported action",
+		},
+		{
+			name: "restore step service shaped as an option",
+			modify: func(c *config.StackConfig) {
+				c.RestoreSteps = []config.RestoreStep{{Action: config.RestoreActionComposeUp, Services: []string{"--profile=*"}}}
+			},
+			wantErr: "services",
 		},
 		{
 			name: "valid stack with valid reverse_proxy_provider",

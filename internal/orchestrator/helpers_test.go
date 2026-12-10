@@ -264,7 +264,12 @@ func buildTestBundle(t *testing.T, root, stackName string) config.Bundle {
 					{Path: hostLogrotate, Owner: "root:root", FileMode: "0400"},
 				},
 				Databases: []config.DatabaseConfig{
-					{ID: "primary", Driver: "postgres", Service: "pg", DBUser: stackName, DBName: stackName},
+					{
+						ID:      "primary",
+						Driver:  "postgres",
+						Service: "pg",
+						Secrets: newTestSecrets(),
+					},
 				},
 				ReverseProxy: config.StackReverseProxyConfig{
 					ACMENames:   []string{stackName},
@@ -305,6 +310,15 @@ func mustValidateBundle(t *testing.T, raw *config.Bundle) *validator.Bundle {
 		t.Fatalf("validator.ValidateBundle failed: %v", err)
 	}
 	return validated
+}
+
+func newTestSecrets() *config.DBSecretsConfig {
+	secretsRoot := "/run/secrets"
+	return &config.DBSecretsConfig{
+		UserFile:     filepath.Join(secretsRoot, "db_user"),
+		DBFile:       filepath.Join(secretsRoot, "db_name"),
+		PasswordFile: filepath.Join(secretsRoot, "db_password"),
+	}
 }
 
 func writeFakeAccounts(t *testing.T, root, stackName string) (pPath, gPath string) {

@@ -1,12 +1,9 @@
 package database
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
-	"os/exec"
-	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,15 +34,12 @@ func TestDumpAndRestoreDrivers(t *testing.T) {
 		driver         string
 		service        string
 		host           string
-		dbUser         string
-		dbName         string
 		wantDumpMatch  string
 		wantImportTerm string
-		useContainer   bool
+		needsSecrets   bool
 	}{
-		{name: "postgres container secrets", id: "pg-main", driver: driverPostgres, service: "pg", host: "/var/run/postgresql", useContainer: true, wantDumpMatch: "pg_dump", wantImportTerm: "psql"},
-		{name: "mariadb container secrets", id: "maria-sec", driver: driverMariaDB, service: "db", useContainer: true, wantDumpMatch: "mariadb-dump", wantImportTerm: "/run/secrets/db_auth"},
-		{name: "mariadb direct args", id: "maria-direct", driver: driverMariaDB, service: "db", dbUser: "appuser", dbName: "appdb", wantDumpMatch: "mariadb-dump", wantImportTerm: "appuser"},
+		{name: "postgres container secrets", id: "pg-main", driver: driverPostgres, service: "pg", host: "/var/run/postgresql", needsSecrets: true, wantDumpMatch: "pg_dump", wantImportTerm: "psql"},
+		{name: "mariadb container secrets", id: "maria-sec", driver: driverMariaDB, service: "db", needsSecrets: true, wantDumpMatch: "mariadb-dump", wantImportTerm: "db_password"},
 		{name: "wp-cli driver", id: "wp", driver: driverWPCLI, service: "wp", wantDumpMatch: "export", wantImportTerm: "import"},
 	}
 
@@ -58,16 +52,9 @@ func TestDumpAndRestoreDrivers(t *testing.T) {
 				Driver:  tc.driver,
 				Service: tc.service,
 				Host:    tc.host,
-				DBUser:  tc.dbUser,
-				DBName:  tc.dbName,
 			}
-			if tc.useContainer {
-				secretsRoot := "/run/secrets"
-				dbCfg.Secrets = &config.DBSecretsConfig{
-					UserFile:     path.Join(secretsRoot, "db_user"),
-					DBFile:       path.Join(secretsRoot, "db_name"),
-					PasswordFile: path.Join(secretsRoot, "db_auth"),
-				}
+			if tc.needsSecrets {
+				dbCfg.Secrets = containerSecrets()
 			}
 
 			runner := &fakeDBRunner{dumpBytes: []byte("CREATE TABLE t(id int);")}
@@ -198,7 +185,7 @@ func TestDumpAndRestoreErrors(t *testing.T) {
 			if driver == "" {
 				driver = "postgres"
 			}
-			db := config.DatabaseConfig{ID: "db", Driver: driver, Service: "svc"}
+			db := config.DatabaseConfig{ID: "db", Driver: driver, Service: "svc", Secrets: containerSecrets()}
 
 			var err error
 			if tc.isRestore {
@@ -284,54 +271,6 @@ func TestDumpToFileOSFailures(t *testing.T) {
 	}
 }
 
-func TestExecWithSecretsErrors(t *testing.T) {
-	t.Parallel()
-
-	failingRunner := &fakeDBRunner{failAll: true}
-	engine := NewEngine(failingRunner, docker.NewClient(failingRunner))
-
-	cases := []struct {
-		name       string
-		user       string
-		wantErrMsg string
-		hasSecrets bool
-	}{
-		{name: "container source exec failure", wantErrMsg: "docker exec db", hasSecrets: true},
-		{name: "direct exec failure", user: "user", wantErrMsg: "docker exec db", hasSecrets: false},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			db := config.DatabaseConfig{
-				ID:      tc.name,
-				Service: "db",
-				DBUser:  tc.user,
-			}
-			if tc.hasSecrets {
-				db.Secrets = &config.DBSecretsConfig{
-					PasswordFile: path.Join("/run", "secrets", "db_token"),
-				}
-			}
-			err := engine.execWithSecrets(context.Background(), "/compose.yaml", &db, "echo test", func() []string {
-				return []string{"cmd"}
-			}, nil, nil)
-			if err == nil || !strings.Contains(err.Error(), tc.wantErrMsg) {
-				t.Fatalf("expected error containing %q, got %v", tc.wantErrMsg, err)
-			}
-		})
-	}
-}
-
-func TestImportStreamUnsupportedDriver(t *testing.T) {
-	t.Parallel()
-
-	engine := NewEngine(&fakeDBRunner{}, nil)
-	db := &config.DatabaseConfig{Driver: "unsupported_drv"}
-	if err := engine.importStream(context.Background(), "/compose.yaml", db, nil); err == nil {
-		t.Fatalf("expected unsupported driver error")
-	}
-}
-
 func TestPipeAndFileCloseErrors(t *testing.T) {
 	origPipe := newPipe
 	origClose := closeFile
@@ -395,7 +334,7 @@ func TestPipeAndFileCloseErrors(t *testing.T) {
 
 			runner := &fakeDBRunner{dumpBytes: []byte("CREATE TABLE t(id int);")}
 			engine := NewEngine(runner, docker.NewClient(runner))
-			dbCfg := &config.DatabaseConfig{ID: "db-pipe", Driver: "mariadb", Service: "db"}
+			dbCfg := &config.DatabaseConfig{ID: "db-pipe", Driver: "mariadb", Service: "db", Secrets: containerSecrets()}
 			target := filepath.Join(t.TempDir(), "target.sql.zst")
 
 			var err error
@@ -448,99 +387,17 @@ func TestLimitedDumpReaderEdges(t *testing.T) {
 	}
 }
 
-func TestContainerSecretsScriptAndOpenFileRestore(t *testing.T) {
+func TestRestoreFromOpenFileWithLimitGuards(t *testing.T) {
 	t.Parallel()
-
-	pgProbe := buildPostgresContainerScript("--no-owner --no-acl", `sh -c 'printf "%s|%s" "${PGPASSWORD:-}" "$*"' _`)
-	mariaProbe := buildMariaContainerScript("--quick", `sh -c 'printf "%s|%s" "${MYSQL_PWD:-}" "$*"' _`)
-
-	secDir := t.TempDir()
-	uFile := filepath.Join(secDir, "u.sec")
-	dFile := filepath.Join(secDir, "d.sec")
-	pFile := filepath.Join(secDir, "p.sec")
-	for _, item := range []struct {
-		path string
-		body string
-	}{
-		{path: uFile, body: "sec_user\r\n"},
-		{path: dFile, body: "sec_db\r\n"},
-		{path: pFile, body: "sec_pass\r\n"},
-	} {
-		if err := os.WriteFile(item.path, []byte(item.body), 0o600); err != nil {
-			t.Fatalf("write secret %q: %v", item.path, err)
-		}
-	}
-
-	cases := []struct {
-		name    string
-		script  string
-		uFile   string
-		uFall   string
-		dFile   string
-		dFall   string
-		pFile   string
-		host    string
-		wantOut string
-		wantErr bool
-	}{
-		{
-			name:    "postgres secrets with crlf and socket host",
-			script:  pgProbe,
-			uFile:   uFile,
-			dFile:   dFile,
-			pFile:   pFile,
-			host:    "/var/run/postgresql",
-			wantOut: "sec_pass|-d sec_db -U sec_user -h /var/run/postgresql --no-owner --no-acl",
-		},
-		{
-			name:    "mariadb secrets with crlf and host",
-			script:  mariaProbe,
-			uFile:   uFile,
-			dFile:   dFile,
-			pFile:   pFile,
-			host:    "db.internal.example",
-			wantOut: "sec_pass|-u sec_user -h db.internal.example --quick sec_db",
-		},
-		{
-			name:    "postgres empty secrets use fallback values",
-			script:  pgProbe,
-			uFall:   "fb_user",
-			dFall:   "fb_db",
-			wantOut: "|-d fb_db -U fb_user --no-owner --no-acl",
-		},
-		{
-			name:    "missing secret file aborts immediately under set -eu",
-			script:  pgProbe,
-			uFile:   filepath.Join(secDir, "missing.sec"),
-			dFall:   "fb_db",
-			wantErr: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var stdout bytes.Buffer
-			cmd := exec.CommandContext(context.Background(), "/bin/sh")
-			cmd.Args = append(cmd.Args, "-c", tc.script, "_", tc.uFile, tc.uFall, tc.dFile, tc.dFall, tc.pFile, tc.host)
-			cmd.Stdout = &stdout
-			err := cmd.Run()
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("sh execution err = %v, wantErr = %v (out=%q)", err, tc.wantErr, stdout.String())
-			}
-			if !tc.wantErr && stdout.String() != tc.wantOut {
-				t.Fatalf("stdout = %q, want %q", stdout.String(), tc.wantOut)
-			}
-		})
-	}
 
 	engine := NewEngine(&fakeDBRunner{}, nil)
 	dbCfg := &config.DatabaseConfig{ID: "open_db", Driver: "mariadb", Service: "db"}
-	if err := engine.RestoreFromOpenFileWithLimit(context.Background(), "/compose.yaml", dbCfg, nil, "nil.sql.zst", 1024); err == nil || !strings.Contains(err.Error(), "must not be nil") {
+
+	if err := engine.RestoreFromOpenFileWithLimit(t.Context(), "/compose.yaml", dbCfg, nil, "nil.sql.zst", 1024); err == nil || !strings.Contains(err.Error(), "must not be nil") {
 		t.Fatalf("expected nil file error, got %v", err)
 	}
 
-	canceledCtx, cancel := context.WithCancel(context.Background())
+	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := engine.RestoreFromOpenFileWithLimit(canceledCtx, "/compose.yaml", dbCfg, nil, "canceled.sql.zst", 1024); err == nil || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("expected context canceled error, got %v", err)

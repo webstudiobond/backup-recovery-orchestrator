@@ -2,6 +2,8 @@ package config
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +13,7 @@ import (
 func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	root := newConfigDir(t)
 	globalPath := filepath.Join(root, "config.json")
 
 	writeTestFile(t, globalPath, `{
@@ -44,7 +46,6 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
       "name": "s3-archive",
       "type": "rclone",
       "remote": "s3crypt:bucket/bro",
-      "rclone_config": "/etc/rclone/rclone.conf",
       "remote_count": 30
     }
   ]
@@ -187,6 +188,11 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
 	assertAlphaStack(t, &bundle, &bundle.Stacks[0])
 	assertBetaStack(t, &bundle.Stacks[1])
 
+	edgeProxy, ok := bundle.StackByName("edge-proxy")
+	if !ok || edgeProxy.ComposeFile != "/srv/edge-proxy/docker-compose.yaml" {
+		t.Fatalf("expected compose file derived from custom stack_dir, got %+v", edgeProxy)
+	}
+
 	found, ok := bundle.StackByName("app-alpha")
 	if !ok || found.Name != "app-alpha" {
 		t.Fatalf("expected StackByName to locate app-alpha")
@@ -229,7 +235,7 @@ func TestMaxUncompressedGBDefaultsAndExplicit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			baseDir := t.TempDir()
+			baseDir := newConfigDir(t)
 			writeTestFile(t, filepath.Join(baseDir, configFileName), tc.jsonBody)
 			got, err := loadGlobalFromDir(ctx, baseDir)
 			if err != nil {
@@ -403,7 +409,7 @@ func TestDecodeStrictJSONFileAndGlobalConfig(t *testing.T) {
 func TestLoadBundleWithProfilesError(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
+	dir := newConfigDir(t)
 	badProfilesDir := filepath.Join(dir, "profiles")
 	writeTestFile(t, filepath.Join(badProfilesDir, "bad.json"), "{corrupted")
 	cfgPath := filepath.Join(dir, "config.json")
@@ -453,6 +459,23 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 			name:        "removed conf_dir field rejected in global config",
 			globalJSON:  `{"conf_dir": "/tmp/conf.d"}`,
 			errContains: `unknown field "conf_dir"`,
+		},
+		{
+			name:        "removed db_user field rejected in stack config",
+			globalJSON:  baseGlobal,
+			singleStack: `{"databases": [{"driver": "postgres", "service": "postgres", "db_user": "app_user"}]}`,
+			errContains: `unknown field "db_user"`,
+		},
+		{
+			name:        "removed compose_file field rejected in stack config",
+			globalJSON:  baseGlobal,
+			singleStack: `{"compose_file": "/etc/docker-compose.yaml"}`,
+			errContains: `unknown field "compose_file"`,
+		},
+		{
+			name:        "removed rclone_config field rejected in global config",
+			globalJSON:  `{"destinations": [{"name": "offsite", "type": "rclone", "remote": "s3crypt:bucket", "rclone_config": "/etc/rclone/rclone.conf"}]}`,
+			errContains: `unknown field "rclone_config"`,
 		},
 		{
 			name:        "missing profile",
@@ -515,7 +538,7 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			dir := t.TempDir()
+			dir := newConfigDir(t)
 			cfgPath := filepath.Join(dir, "config.json")
 			writeTestFile(t, cfgPath, tc.globalJSON)
 
@@ -529,7 +552,7 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 				writeTestFile(t, filepath.Join(dir, "conf.d", name), body)
 			}
 			if tc.singleStack == "" && len(tc.extraStacks) == 0 {
-				if err := os.MkdirAll(filepath.Join(dir, "conf.d"), 0o750); err != nil {
+				if err := os.MkdirAll(filepath.Join(dir, "conf.d"), 0o700); err != nil {
 					t.Fatalf("mkdir conf.d: %v", err)
 				}
 			}
@@ -537,6 +560,47 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 			_, err := loadTestBundle(context.Background(), t, dir)
 			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 				t.Fatalf("expected error containing %q, got %v", tc.errContains, err)
+			}
+		})
+	}
+}
+
+func TestLoadBundleRejectsUntrustedConfigPaths(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		chmodPath string
+		linkTo    string
+		mode      fs.FileMode
+	}{
+		{name: "world readable base directory", chmodPath: ".", mode: 0o755},
+		{name: "group readable conf.d", chmodPath: "conf.d", mode: 0o750},
+		{name: "symlinked profiles directory", linkTo: "real_profiles"},
+		{name: "world executable stack config", chmodPath: "conf.d/app.json", mode: 0o644},
+		{name: "world readable global config", chmodPath: "config.json", mode: 0o604},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := newConfigDir(t)
+			writeTestFile(t, filepath.Join(dir, configFileName), `{}`)
+			writeTestFile(t, filepath.Join(dir, confDirName, "app.json"), `{}`)
+			wantText := fmt.Sprintf("%04o", tc.mode)
+			if tc.linkTo != "" {
+				profilesPath := filepath.Join(dir, profilesDirName)
+				writeTestFile(t, filepath.Join(dir, tc.linkTo, "base.json"), `{}`)
+				prepareConfigSymlink(t, profilesPath, filepath.Join(dir, tc.linkTo))
+				wantText = profilesPath
+			} else {
+				chmodConfigEntry(t, filepath.Join(dir, tc.chmodPath), tc.mode)
+			}
+
+			_, err := loadTestBundle(context.Background(), t, dir)
+			if err == nil || !strings.Contains(err.Error(), wantText) {
+				t.Fatalf("expected error containing %q, got %v", wantText, err)
 			}
 		})
 	}
@@ -552,7 +616,7 @@ func TestLoadGlobalStandalone(t *testing.T) {
 		t.Fatal("expected canceled context error from LoadGlobal")
 	}
 
-	dir := t.TempDir()
+	dir := newConfigDir(t)
 	writeTestFile(t, filepath.Join(dir, configFileName), `{
 		"max_archive_gb": 300,
 		"lvm": {
@@ -578,8 +642,12 @@ func TestLoadExampleConfigs(t *testing.T) {
 		t.Fatalf("expected defaultConfigDir /etc/bro, got %q", defaultConfigDir)
 	}
 
+	exampleDir := filepath.Join("..", "..", "examples", "etc", "bro")
+	stagedDir := newConfigDir(t)
+	copyConfigTree(t, exampleDir, stagedDir)
+
 	origConfigDir := configDir
-	configDir = filepath.Join("..", "..", "examples", "etc", "bro")
+	configDir = stagedDir
 	t.Cleanup(func() { configDir = origConfigDir })
 
 	ctx := context.Background()

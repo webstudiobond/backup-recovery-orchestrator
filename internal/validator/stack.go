@@ -2,7 +2,6 @@ package validator
 
 import (
 	"fmt"
-	"path/filepath"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/account"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
@@ -67,9 +66,6 @@ func validateStackIdentityAndPaths(cfg *config.StackConfig) error {
 	}
 	if err := safepath.ValidateAbsDir(cfg.StackDir, "stack_dir"); err != nil {
 		return fmt.Errorf("validate stack_dir: %w", err)
-	}
-	if !filepath.IsAbs(cfg.ComposeFile) {
-		return fmt.Errorf("compose_file %q must be an absolute path", cfg.ComposeFile)
 	}
 	return nil
 }

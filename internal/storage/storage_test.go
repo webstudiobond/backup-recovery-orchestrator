@@ -75,7 +75,7 @@ func TestSyncArchiveAndRetention(t *testing.T) {
 	if cleanErr := mgr.CleanupRemote(ctx, &dest); cleanErr != nil {
 		t.Fatalf("CleanupRemote error: %v", cleanErr)
 	}
-	if len(runner.calls) != 1 || !slices.Equal(runner.calls[0], []string{"rclone", "cleanup", "cloud-primary-enc:"}) {
+	if len(runner.calls) != 1 || !slices.Equal(runner.calls[0], []string{"rclone", "--config", config.RcloneConfigPath, "cleanup", "--", "cloud-primary-enc:"}) {
 		t.Fatalf("unexpected rclone cleanup call: %+v", runner.calls)
 	}
 
@@ -320,6 +320,7 @@ func TestCleanupRemoteValidationAndErrors(t *testing.T) {
 		{name: "colon_in_remote", dest: &config.DestinationConfig{RcloneCleanupRemote: "bad:remote"}, isInvalidName: true},
 		{name: "slash_in_remote", dest: &config.DestinationConfig{RcloneCleanupRemote: "bad/remote"}, isInvalidName: true},
 		{name: "space_in_remote", dest: &config.DestinationConfig{RcloneCleanupRemote: "bad remote"}, isInvalidName: true},
+		{name: "dash_in_remote", dest: &config.DestinationConfig{RcloneCleanupRemote: "-v"}, isInvalidName: true},
 		{name: "runner_error", dest: &config.DestinationConfig{RcloneCleanupRemote: "cloud-fail"}, runnerErr: errors.New("simulated failure"), errSubstr: "rclone cleanup on"},
 	}
 

@@ -94,7 +94,7 @@ func TestEnsureReadyFUSE(t *testing.T) {
 		if err := verifier.EnsureReady(ctx, &dest); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(runner.calls) != 1 || !slices.Equal(runner.calls[0], []string{"systemctl", "start", "mnt-cloud-secondary.mount"}) {
+		if len(runner.calls) != 1 || !slices.Equal(runner.calls[0], []string{"systemctl", "start", "--", "mnt-cloud-secondary.mount"}) {
 			t.Fatalf("expected systemctl start call, got %+v", runner.calls)
 		}
 	})

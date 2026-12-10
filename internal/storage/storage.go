@@ -141,14 +141,18 @@ func (m *Manager) SyncStack(ctx context.Context, dest *config.DestinationConfig,
 
 // CleanupRemote runs optional rclone trash cleanup for a destination after retention pruning completes.
 func (m *Manager) CleanupRemote(ctx context.Context, dest *config.DestinationConfig) error {
-	if dest == nil || strings.TrimSpace(dest.RcloneCleanupRemote) == "" {
+	if dest == nil {
 		return nil
 	}
+
 	remote := strings.TrimSpace(dest.RcloneCleanupRemote)
-	if strings.ContainsAny(remote, ":/\\ \t\r\n") {
-		return fmt.Errorf("invalid rclone cleanup remote name %q", remote)
+	if remote == "" {
+		return nil
 	}
-	if err := m.runRclone(ctx, dest.RcloneConfig, "cleanup", remote+":"); err != nil {
+	if err := validateCleanupRemoteName(remote); err != nil {
+		return fmt.Errorf("invalid rclone cleanup remote name %q: %w", remote, err)
+	}
+	if err := m.runRclone(ctx, "cleanup", "--", remote+":"); err != nil {
 		return fmt.Errorf("rclone cleanup on %q: %w", remote, err)
 	}
 	return nil

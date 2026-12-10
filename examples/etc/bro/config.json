@@ -33,7 +33,6 @@
       "name": "offsite-s3",
       "type": "rclone",
       "remote": "s3crypt:bro-backups",
-      "rclone_config": "/etc/rclone/rclone.conf",
       "remote_count": 30
     },
     {

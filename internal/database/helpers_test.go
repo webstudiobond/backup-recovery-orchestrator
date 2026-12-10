@@ -7,12 +7,69 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"testing"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 )
+
+func containerSecrets() *config.DBSecretsConfig {
+	return &config.DBSecretsConfig{
+		UserFile:     "/run/secrets/db_user",
+		DBFile:       "/run/secrets/db_name",
+		PasswordFile: path.Join("/run", "secrets", "db_password"),
+	}
+}
+
+func withSecrets(mutate func(*config.DBSecretsConfig)) *config.DBSecretsConfig {
+	secrets := containerSecrets()
+	mutate(secrets)
+	return secrets
+}
+
+func secretFixture(t *testing.T, dir, user, db string) (userFile, dbFile, passFile string) {
+	t.Helper()
+
+	return writeSecretFile(t, dir, "user.secret", user),
+		writeSecretFile(t, dir, "db.secret", db),
+		writeSecretFile(t, dir, "pass.secret", "sec_pass\r\n")
+}
+
+func writeSecretFile(t *testing.T, dir, name, body string) string {
+	t.Helper()
+
+	filePath := filepath.Join(dir, name)
+	if err := os.WriteFile(filePath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write secret %q: %v", filePath, err)
+	}
+	return filePath
+}
+
+func runContainerScript(t *testing.T, script string, args ...string) (string, error) {
+	t.Helper()
+
+	var stdout bytes.Buffer
+	cmd := exec.CommandContext(t.Context(), "/bin/sh")
+	cmd.Args = append(cmd.Args, "-c", script, "_")
+	cmd.Args = append(cmd.Args, args...)
+	cmd.Stdout = &stdout
+	err := cmd.Run()
+	return stdout.String(), err
+}
+
+func splitContainerCall(call *dbCall) (script string, operands []string, ok bool) {
+	shIdx := slices.Index(call.args, "sh")
+	if shIdx < 0 || shIdx+3 >= len(call.args) || call.args[shIdx+1] != "-c" || call.args[shIdx+3] != "_" {
+		return "", nil, false
+	}
+	return call.args[shIdx+2], slices.Clone(call.args[shIdx+4:]), true
+}
 
 type dbCall struct {
 	name  string

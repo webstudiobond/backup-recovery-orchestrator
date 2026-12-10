@@ -1,15 +1,18 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/identifier"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/mount"
 )
 
-// ValidateDestinations verifies unique destination identifiers, explicit transport fields, and retention overrides.
+// ValidateDestinations verifies unique destination identifiers, explicit transport fields, systemd unit names, and rclone remotes.
 func ValidateDestinations(destinations []config.DestinationConfig) error {
 	seen := make(map[string]struct{}, len(destinations))
 	for i := range destinations {
@@ -82,6 +85,13 @@ func validateSingleDestination(dest *config.DestinationConfig) error {
 		return fmt.Errorf("destination %q type %q must be explicitly set to 'fuse', 'mount', 'dir', or 'rclone'", dest.Name, dest.Type)
 	}
 
+	if err := mount.ValidateUnitName(dest.SystemdUnit); err != nil {
+		return fmt.Errorf("destination %q systemd_unit: %w", dest.Name, err)
+	}
+	if err := validateCleanupRemoteName(strings.TrimSpace(dest.RcloneCleanupRemote)); err != nil {
+		return fmt.Errorf("destination %q rclone_cleanup_remote: %w", dest.Name, err)
+	}
+
 	if dest.WaitTimeoutSec < 0 {
 		return fmt.Errorf("destination %q wait_timeout_sec must be non-negative", dest.Name)
 	}
@@ -93,14 +103,25 @@ func validateSingleDestination(dest *config.DestinationConfig) error {
 
 func validateRcloneDestination(dest *config.DestinationConfig) error {
 	remote := strings.TrimSpace(dest.Remote)
-	if remote == "" || !strings.Contains(remote, ":") {
+	name, _, found := strings.Cut(remote, ":")
+	if remote == "" || !found {
 		return fmt.Errorf("destination %q of type 'rclone' requires remote in 'name:path' format", dest.Name)
 	}
 	if strings.ContainsAny(remote, " \t\r\n") || strings.Contains(remote, "..") {
 		return fmt.Errorf("destination %q remote %q contains unsafe characters", dest.Name, dest.Remote)
 	}
-	if dest.RcloneConfig != "" && !filepath.IsAbs(dest.RcloneConfig) {
-		return fmt.Errorf("destination %q rclone_config %q must be absolute", dest.Name, dest.RcloneConfig)
+	if err := identifier.Validate(name, "remote name"); err != nil {
+		return fmt.Errorf("destination %q remote %q: %w", dest.Name, dest.Remote, err)
+	}
+	return nil
+}
+
+func validateCleanupRemoteName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if strings.HasPrefix(name, "-") || strings.ContainsAny(name, ":/\\ \t\r\n") || strings.ContainsFunc(name, unicode.IsControl) {
+		return errors.New("remote name must not start with '-' or contain ':', '/', '\\', whitespace, or control characters")
 	}
 	return nil
 }

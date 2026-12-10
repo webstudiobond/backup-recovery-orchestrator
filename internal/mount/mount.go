@@ -101,7 +101,7 @@ func (v *Verifier) waitForMount(ctx context.Context, dest *config.DestinationCon
 	if strings.TrimSpace(dest.SystemdUnit) != "" {
 		startErr = v.Runner.Run(ctx, &cmdexec.Spec{
 			Name: cmdexec.BinSystemctl,
-			Args: []string{"start", dest.SystemdUnit},
+			Args: []string{"start", "--", dest.SystemdUnit},
 		})
 	}
 

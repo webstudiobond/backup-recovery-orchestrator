@@ -2,6 +2,7 @@ package validator
 
 import (
 	"context"
+	"path"
 	"reflect"
 	"strings"
 	"testing"
@@ -204,7 +205,9 @@ func TestBundleImmutabilityAndDuplicateStacks(t *testing.T) {
 			Driver:  "postgres",
 			Service: "db",
 			Secrets: &config.DBSecretsConfig{
-				UserFile: "/run/secrets/db_user",
+				UserFile:     "/run/secrets/db_user",
+				DBFile:       "/run/secrets/db_name",
+				PasswordFile: path.Join("/run", "secrets", "db_password"),
 			},
 		},
 	}

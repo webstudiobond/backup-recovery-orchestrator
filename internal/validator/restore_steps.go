@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/identifier"
 )
 
 func validateRestoreSteps(steps []config.RestoreStep, dbs []config.DatabaseConfig) error {
@@ -25,30 +26,58 @@ func validateRestoreSteps(steps []config.RestoreStep, dbs []config.DatabaseConfi
 func validateRestoreStep(idx int, step *config.RestoreStep, dbIDs map[string]struct{}) error {
 	switch step.Action {
 	case config.RestoreActionComposeDown, config.RestoreActionExtractFiles, config.RestoreActionApplyDAC,
-		config.RestoreActionExtractHostFiles, config.RestoreActionDeployReverseProxy, config.RestoreActionComposeUp,
-		config.RestoreActionWaitHealthy, config.RestoreActionComposeRestart:
+		config.RestoreActionExtractHostFiles, config.RestoreActionDeployReverseProxy:
 		return nil
 	case config.RestoreActionMoveContents:
 		return validateMoveContentsStep(idx, step)
 	case config.RestoreActionDBImport:
-		if step.DatabaseID == "" {
-			if len(dbIDs) == 0 {
-				return fmt.Errorf("restore_steps[%d] db_import requires at least one configured database", idx)
-			}
-			return nil
-		}
-		if _, ok := dbIDs[step.DatabaseID]; !ok {
-			return fmt.Errorf("restore_steps[%d] db_import references unknown database_id %q", idx, step.DatabaseID)
-		}
-		return nil
+		return validateDBImportStep(idx, step, dbIDs)
+	case config.RestoreActionComposeUp, config.RestoreActionComposeRestart:
+		return validateRestoreStepServices(idx, step.Action, step.Services)
+	case config.RestoreActionWaitHealthy:
+		return validateWaitHealthyStep(idx, step)
 	case config.RestoreActionComposeExec, config.RestoreActionComposeRun:
-		if strings.TrimSpace(step.Service) == "" || (len(step.Command) == 0 && len(step.Args) == 0) {
-			return fmt.Errorf("restore_steps[%d] %s requires service and command or args", idx, step.Action)
-		}
-		return nil
+		return validateComposeCommandStep(idx, step)
 	default:
 		return fmt.Errorf("restore_steps[%d] has unsupported action %q", idx, step.Action)
 	}
+}
+
+func validateDBImportStep(idx int, step *config.RestoreStep, dbIDs map[string]struct{}) error {
+	if step.DatabaseID == "" {
+		if len(dbIDs) == 0 {
+			return fmt.Errorf("restore_steps[%d] db_import requires at least one configured database", idx)
+		}
+		return nil
+	}
+	if _, ok := dbIDs[step.DatabaseID]; !ok {
+		return fmt.Errorf("restore_steps[%d] db_import references unknown database_id %q", idx, step.DatabaseID)
+	}
+	return nil
+}
+
+func validateRestoreStepServices(idx int, action string, services []string) error {
+	if err := identifier.ValidateList(services, "services entry"); err != nil {
+		return fmt.Errorf("restore_steps[%d] %s services: %w", idx, action, err)
+	}
+	return nil
+}
+
+func validateWaitHealthyStep(idx int, step *config.RestoreStep) error {
+	if step.TimeoutSec < 0 {
+		return fmt.Errorf("restore_steps[%d] wait_healthy timeout_sec must be non-negative", idx)
+	}
+	return validateRestoreStepServices(idx, step.Action, step.Services)
+}
+
+func validateComposeCommandStep(idx int, step *config.RestoreStep) error {
+	if err := identifier.Validate(step.Service, "service"); err != nil {
+		return fmt.Errorf("restore_steps[%d] %s service: %w", idx, step.Action, err)
+	}
+	if len(step.Command) == 0 && len(step.Args) == 0 {
+		return fmt.Errorf("restore_steps[%d] %s requires command or args", idx, step.Action)
+	}
+	return nil
 }
 
 func validateMoveContentsStep(idx int, step *config.RestoreStep) error {

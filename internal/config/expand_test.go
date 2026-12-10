@@ -10,7 +10,7 @@ import (
 func TestProfileVarsExpansion(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
+	dir := newConfigDir(t)
 	cfgPath := filepath.Join(dir, "config.json")
 	writeTestFile(t, cfgPath, `{
   "lvm": {

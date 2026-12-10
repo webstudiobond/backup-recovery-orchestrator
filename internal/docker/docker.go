@@ -33,9 +33,9 @@ func NewClient(runner cmdexec.Runner) *Client {
 
 // Up starts all services or the selected subset in detached mode.
 func (c *Client) Up(ctx context.Context, composeFile string, services ...string) error {
-	args := make([]string, 0, 2+len(services))
+	args := make([]string, 0, 3+len(services))
 	args = append(args, "up", "-d")
-	args = append(args, services...)
+	args = appendServiceArgs(args, services)
 	return c.runCompose(ctx, composeFile, args, nil, nil)
 }
 
@@ -46,9 +46,9 @@ func (c *Client) Down(ctx context.Context, composeFile string) error {
 
 // Restart restarts all services or the selected subset for the given compose file.
 func (c *Client) Restart(ctx context.Context, composeFile string, services ...string) error {
-	args := make([]string, 0, 1+len(services))
+	args := make([]string, 0, 2+len(services))
 	args = append(args, "restart")
-	args = append(args, services...)
+	args = appendServiceArgs(args, services)
 	return c.runCompose(ctx, composeFile, args, nil, nil)
 }
 
@@ -57,7 +57,7 @@ func (c *Client) Kill(ctx context.Context, composeFile, service, signal string) 
 	if strings.TrimSpace(service) == "" || strings.TrimSpace(signal) == "" {
 		return errors.New("service and signal must not be empty")
 	}
-	return c.runCompose(ctx, composeFile, []string{"kill", "-s", signal, service}, nil, nil)
+	return c.runCompose(ctx, composeFile, []string{"kill", "-s", signal, "--", service}, nil, nil)
 }
 
 // Exec runs a non-interactive command inside a running compose service container.
@@ -65,12 +65,12 @@ func (c *Client) Exec(ctx context.Context, composeFile, service string, envVars,
 	if strings.TrimSpace(service) == "" || len(cmdArgs) == 0 {
 		return errors.New("service and command arguments must not be empty")
 	}
-	args := make([]string, 0, 3+len(envVars)*2+len(cmdArgs))
+	args := make([]string, 0, 4+len(envVars)*2+len(cmdArgs))
 	args = append(args, "exec", "-T")
 	for _, entry := range envVars {
 		args = append(args, "-e", entry)
 	}
-	args = append(args, service)
+	args = append(args, "--", service)
 	args = append(args, cmdArgs...)
 	return c.runCompose(ctx, composeFile, args, stdin, stdout)
 }
@@ -80,12 +80,12 @@ func (c *Client) Run(ctx context.Context, composeFile, service string, envVars, 
 	if strings.TrimSpace(service) == "" || len(cmdArgs) == 0 {
 		return errors.New("service and command arguments must not be empty")
 	}
-	args := make([]string, 0, 5+len(envVars)*2+len(cmdArgs))
+	args := make([]string, 0, 6+len(envVars)*2+len(cmdArgs))
 	args = append(args, "run", "--rm", "-T", "--no-deps")
 	for _, entry := range envVars {
 		args = append(args, "-e", entry)
 	}
-	args = append(args, service)
+	args = append(args, "--", service)
 	args = append(args, cmdArgs...)
 	return c.runCompose(ctx, composeFile, args, stdin, stdout)
 }
@@ -96,6 +96,14 @@ func (c *Client) CheckReverseProxyConfig(ctx context.Context, composeFile, servi
 		return errors.New("reverse-proxy service_name and check command must not be empty")
 	}
 	return c.Exec(ctx, composeFile, serviceName, nil, cmdArgs, nil, nil)
+}
+
+func appendServiceArgs(args, services []string) []string {
+	if len(services) == 0 {
+		return args
+	}
+	args = append(args, "--")
+	return append(args, services...)
 }
 
 func composeArgs(composeFile string, subArgs []string) ([]string, error) {

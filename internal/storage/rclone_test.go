@@ -30,10 +30,9 @@ func TestSyncRcloneDriver(t *testing.T) {
 	mgr := NewManager(runner, newMockVerifier())
 
 	dest := config.DestinationConfig{
-		Name:         "s3",
-		Type:         config.DestTypeRclone,
-		Remote:       "s3crypt:backups",
-		RcloneConfig: "/etc/rclone/rclone.conf",
+		Name:   "s3",
+		Type:   config.DestTypeRclone,
+		Remote: "s3crypt:backups",
 	}
 
 	res, err := mgr.SyncArchive(ctx, &dest, "app-beta", archivePath, 2)
@@ -49,8 +48,24 @@ func TestSyncRcloneDriver(t *testing.T) {
 	if len(runner.calls) != 4 {
 		t.Fatalf("expected 4 rclone calls (lsf, copyto, lsf, deletefile), got %+v", runner.calls)
 	}
-	if !slices.Contains(runner.calls[1], "--config") || !slices.Contains(runner.calls[1], "copyto") {
-		t.Fatalf("expected --config copyto call, got %+v", runner.calls[1])
+
+	stackRemoteDir := "s3crypt:backups/app-beta"
+	separatorCalls := []struct {
+		command  string
+		operands []string
+		index    int
+	}{
+		{index: 0, command: "lsf", operands: []string{stackRemoteDir}},
+		{index: 1, command: "copyto", operands: []string{archivePath, stackRemoteDir + "/" + latestName}},
+		{index: 3, command: "deletefile", operands: []string{stackRemoteDir + "/app-beta_2026-11-14_02-00-00.tar"}},
+	}
+	for _, want := range separatorCalls {
+		call := runner.calls[want.index]
+		separatorIdx := slices.Index(call, "--")
+		if !slices.Equal(call[:4], []string{"rclone", "--config", config.RcloneConfigPath, want.command}) ||
+			separatorIdx < 4 || !slices.Equal(call[separatorIdx+1:], want.operands) {
+			t.Fatalf("expected %s with explicit config and %v after the separator, got %v", want.command, want.operands, call)
+		}
 	}
 }
 
@@ -59,10 +74,9 @@ func TestSyncArchiveRcloneBranches(t *testing.T) {
 
 	ctx := context.Background()
 	dest := config.DestinationConfig{
-		Name:         "s3-test",
-		Type:         config.DestTypeRclone,
-		Remote:       "s3test:bucket",
-		RcloneConfig: "/etc/rclone.conf",
+		Name:   "s3-test",
+		Type:   config.DestTypeRclone,
+		Remote: "s3test:bucket",
 	}
 
 	t.Run("stat_error", func(t *testing.T) {
@@ -150,10 +164,9 @@ func TestSyncStackRcloneErrors(t *testing.T) {
 
 	ctx := context.Background()
 	dest := config.DestinationConfig{
-		Name:         "s3-stack",
-		Type:         config.DestTypeRclone,
-		Remote:       "s3stack:bucket",
-		RcloneConfig: "/etc/rclone/custom.conf",
+		Name:   "s3-stack",
+		Type:   config.DestTypeRclone,
+		Remote: "s3stack:bucket",
 	}
 
 	t.Run("list_local_error", func(t *testing.T) {
@@ -250,10 +263,9 @@ func TestSyncStackRcloneSuccess(t *testing.T) {
 
 	ctx := context.Background()
 	dest := config.DestinationConfig{
-		Name:         "s3-stack",
-		Type:         config.DestTypeRclone,
-		Remote:       "s3stack:bucket",
-		RcloneConfig: "/etc/rclone/custom.conf",
+		Name:   "s3-stack",
+		Type:   config.DestTypeRclone,
+		Remote: "s3stack:bucket",
 	}
 
 	dir := t.TempDir()
@@ -290,16 +302,11 @@ func TestPruneRcloneStackBranches(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	dest := config.DestinationConfig{
-		Name:   "s3-prune",
-		Type:   config.DestTypeRclone,
-		Remote: "s3prune:bucket",
-	}
 
 	t.Run("negative_keep_count", func(t *testing.T) {
 		t.Parallel()
 		mgr := NewManager(&fakeStorageRunner{}, newMockVerifier())
-		pruned, err := mgr.pruneRcloneStack(ctx, &dest, "s3prune:bucket/app-neg", "app-neg", -1)
+		pruned, err := mgr.pruneRcloneStack(ctx, "s3prune:bucket/app-neg", "app-neg", -1)
 		if err != nil || pruned != nil {
 			t.Fatalf("expected nil, nil for keepCount < 0, got %v, %v", pruned, err)
 		}
@@ -309,7 +316,7 @@ func TestPruneRcloneStackBranches(t *testing.T) {
 		t.Parallel()
 		runner := &fakeStorageRunner{outputErr: errors.New("list failed")}
 		mgr := NewManager(runner, newMockVerifier())
-		pruned, err := mgr.pruneRcloneStack(ctx, &dest, "s3prune:bucket/app-listerr", "app-listerr", 1)
+		pruned, err := mgr.pruneRcloneStack(ctx, "s3prune:bucket/app-listerr", "app-listerr", 1)
 		if err == nil || pruned != nil {
 			t.Fatalf("expected error from list, got %v, %v", pruned, err)
 		}
@@ -323,7 +330,7 @@ func TestPruneRcloneStackBranches(t *testing.T) {
 			},
 		}
 		mgr := NewManager(runner, newMockVerifier())
-		pruned, err := mgr.pruneRcloneStack(ctx, &dest, "s3prune:bucket/app-few", "app-few", 2)
+		pruned, err := mgr.pruneRcloneStack(ctx, "s3prune:bucket/app-few", "app-few", 2)
 		if err != nil || pruned != nil {
 			t.Fatalf("expected nil, nil when entries <= keepCount, got %v, %v", pruned, err)
 		}
@@ -338,7 +345,7 @@ func TestPruneRcloneStackBranches(t *testing.T) {
 			failMatch: "app-delerr_2026-11-14",
 		}
 		mgr := NewManager(runner, newMockVerifier())
-		pruned, err := mgr.pruneRcloneStack(ctx, &dest, "s3prune:bucket/app-delerr", "app-delerr", 1)
+		pruned, err := mgr.pruneRcloneStack(ctx, "s3prune:bucket/app-delerr", "app-delerr", 1)
 		if err == nil || !strings.Contains(err.Error(), "app-delerr_2026-11-14") {
 			t.Fatalf("expected deletefile error, got %v", err)
 		}
@@ -352,17 +359,12 @@ func TestListRcloneStackFilesBranches(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	dest := config.DestinationConfig{
-		Name:   "s3-lsf",
-		Type:   config.DestTypeRclone,
-		Remote: "s3lsf:bucket",
-	}
 
 	t.Run("directory_not_found", func(t *testing.T) {
 		t.Parallel()
 		runner := &fakeStorageRunner{outputErr: errors.New("Directory not found")}
 		mgr := NewManager(runner, newMockVerifier())
-		files, err := mgr.listRcloneStackFiles(ctx, &dest, "s3lsf:bucket/app-dnf", "app-dnf")
+		files, err := mgr.listRcloneStackFiles(ctx, "s3lsf:bucket/app-dnf", "app-dnf")
 		if err != nil {
 			t.Fatalf("expected nil error for directory not found, got %v", err)
 		}
@@ -375,7 +377,7 @@ func TestListRcloneStackFilesBranches(t *testing.T) {
 		t.Parallel()
 		runner := &fakeStorageRunner{outputErr: errors.New("connection reset")}
 		mgr := NewManager(runner, newMockVerifier())
-		_, err := mgr.listRcloneStackFiles(ctx, &dest, "s3lsf:bucket/app-gen", "app-gen")
+		_, err := mgr.listRcloneStackFiles(ctx, "s3lsf:bucket/app-gen", "app-gen")
 		if err == nil || !strings.Contains(err.Error(), "rclone lsf") {
 			t.Fatalf("expected rclone lsf error, got %v", err)
 		}
@@ -389,7 +391,7 @@ func TestListRcloneStackFilesBranches(t *testing.T) {
 			},
 		}
 		mgr := NewManager(runner, newMockVerifier())
-		files, err := mgr.listRcloneStackFiles(ctx, &dest, "s3lsf:bucket/app-parse", "app-parse")
+		files, err := mgr.listRcloneStackFiles(ctx, "s3lsf:bucket/app-parse", "app-parse")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -406,7 +408,7 @@ func TestListRcloneStackFilesBranches(t *testing.T) {
 			},
 		}
 		mgr := NewManager(runner, newMockVerifier())
-		_, err := mgr.listRcloneStackFiles(ctx, &dest, "s3lsf:bucket/app-badsize", "app-badsize")
+		_, err := mgr.listRcloneStackFiles(ctx, "s3lsf:bucket/app-badsize", "app-badsize")
 		if err == nil || !strings.Contains(err.Error(), "parse rclone size") {
 			t.Fatalf("expected parse size error, got %v", err)
 		}
@@ -420,7 +422,7 @@ func TestListRcloneStackFilesBranches(t *testing.T) {
 			},
 		}
 		mgr := NewManager(runner, newMockVerifier())
-		_, err := mgr.listRcloneStackFiles(ctx, &dest, "s3lsf:bucket/app-scanerr", "app-scanerr")
+		_, err := mgr.listRcloneStackFiles(ctx, "s3lsf:bucket/app-scanerr", "app-scanerr")
 		if err == nil || !strings.Contains(err.Error(), "scan rclone listing") {
 			t.Fatalf("expected scan rclone listing error, got %v", err)
 		}
@@ -471,7 +473,7 @@ func TestRcloneTargetAndHelpers(t *testing.T) {
 	t.Run("run_rclone_error", func(t *testing.T) {
 		t.Parallel()
 		mgr := NewManager(&fakeStorageRunner{runErr: errors.New("exec error")}, newMockVerifier())
-		err := mgr.runRclone(ctx, "", "version")
+		err := mgr.runRclone(ctx, "version")
 		if err == nil || !strings.Contains(err.Error(), "run rclone") {
 			t.Fatalf("expected run rclone error, got %v", err)
 		}
@@ -480,7 +482,7 @@ func TestRcloneTargetAndHelpers(t *testing.T) {
 	t.Run("output_rclone_error", func(t *testing.T) {
 		t.Parallel()
 		mgr := NewManager(&fakeStorageRunner{outputErr: errors.New("out error")}, newMockVerifier())
-		_, err := mgr.outputRclone(ctx, "", "version")
+		_, err := mgr.outputRclone(ctx, "version")
 		if err == nil || !strings.Contains(err.Error(), "output rclone") {
 			t.Fatalf("expected output rclone error, got %v", err)
 		}
@@ -489,8 +491,7 @@ func TestRcloneTargetAndHelpers(t *testing.T) {
 	t.Run("copy_file_rclone_error", func(t *testing.T) {
 		t.Parallel()
 		mgr := NewManager(&fakeStorageRunner{runErr: errors.New("copyto fail")}, newMockVerifier())
-		dest := config.DestinationConfig{Name: "dest-test"}
-		err := mgr.copyFileRclone(ctx, &dest, "/tmp/src", "s3:target")
+		err := mgr.copyFileRclone(ctx, "/tmp/src", "s3:target")
 		if err == nil || !strings.Contains(err.Error(), "rclone copyto") {
 			t.Fatalf("expected copyto error, got %v", err)
 		}

@@ -14,12 +14,11 @@ func TestApplyBasicLayer(t *testing.T) {
 
 	out := StackConfig{}
 	layer := StackLayer{
-		Enabled:     &enabled,
-		User:        &user,
-		StackDir:    "/opt/stacks/app",
-		ComposeFile: "/opt/stacks/app/docker-compose.yml",
-		ZstdLevel:   &zstd,
-		MinFreeGB:   &minFree,
+		Enabled:   &enabled,
+		User:      &user,
+		StackDir:  "/opt/stacks/app",
+		ZstdLevel: &zstd,
+		MinFreeGB: &minFree,
 		Retention: &RetentionOverride{
 			LocalCount: &zstd,
 		},
@@ -39,9 +38,6 @@ func TestApplyBasicLayer(t *testing.T) {
 	}
 	if out.StackDir != "/opt/stacks/app" {
 		t.Fatalf("expected stack dir /opt/stacks/app, got %q", out.StackDir)
-	}
-	if out.ComposeFile != "/opt/stacks/app/docker-compose.yml" {
-		t.Fatalf("expected compose file /opt/stacks/app/docker-compose.yml, got %q", out.ComposeFile)
 	}
 	if out.ZstdLevel != zstd {
 		t.Fatalf("expected zstd level %d, got %d", zstd, out.ZstdLevel)

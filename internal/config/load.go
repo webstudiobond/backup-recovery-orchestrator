@@ -48,6 +48,10 @@ func loadGlobalFromDir(ctx context.Context, baseDir string) (GlobalConfig, error
 		return GlobalConfig{}, fmt.Errorf("context canceled before loading config: %w", ctxErr)
 	}
 
+	if err := verifyTrustedDir(baseDir); err != nil {
+		return GlobalConfig{}, err
+	}
+
 	cleanPath := filepath.Join(filepath.Clean(baseDir), configFileName)
 	return loadGlobalConfig(cleanPath)
 }
@@ -169,6 +173,9 @@ func loadProfiles(dir string) (map[string]StackLayer, error) {
 		}
 		return nil, fmt.Errorf("read profiles directory %q: %w", dir, err)
 	}
+	if err := verifyTrustedDir(dir); err != nil {
+		return nil, err
+	}
 
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
@@ -195,6 +202,9 @@ func loadStacks(confDir string, global *GlobalConfig, profiles map[string]StackL
 			return nil, fmt.Errorf("conf_dir %q does not exist", confDir)
 		}
 		return nil, fmt.Errorf("read conf_dir %q: %w", confDir, err)
+	}
+	if err := verifyTrustedDir(confDir); err != nil {
+		return nil, err
 	}
 
 	seenNames := make(map[string]struct{})
@@ -240,7 +250,7 @@ func loadStacks(confDir string, global *GlobalConfig, profiles map[string]StackL
 
 func decodeStrictJSONFile(path string, target any) error {
 	cleanPath := filepath.Clean(path)
-	data, err := os.ReadFile(cleanPath)
+	data, err := readTrustedFile(cleanPath)
 	if err != nil {
 		return fmt.Errorf("read file: %w", err)
 	}

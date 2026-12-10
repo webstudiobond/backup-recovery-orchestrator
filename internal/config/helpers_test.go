@@ -2,11 +2,24 @@ package config
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestMain(m *testing.M) {
+	requiredOwner = currentUserOwner
+	os.Exit(m.Run())
+}
+
+func currentUserOwner() fileOwner {
+	return fileOwner{uid: os.Geteuid(), gid: os.Getegid()}
+}
 
 func loadTestBundle(ctx context.Context, t *testing.T, baseDir string) (Bundle, error) {
 	t.Helper()
@@ -20,11 +33,160 @@ func loadTestBundle(ctx context.Context, t *testing.T, baseDir string) (Bundle, 
 
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("mkdir %q: %v", filepath.Dir(path), err)
 	}
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %q: %v", path, err)
+	}
+}
+
+func newConfigDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	chmodConfigEntry(t, dir, 0o700)
+	return dir
+}
+
+func chmodConfigEntry(t *testing.T, path string, mode fs.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod %q: %v", path, err)
+	}
+}
+
+func prepareConfigSymlink(t *testing.T, link, target string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink %q -> %q: %v", link, target, err)
+	}
+}
+
+func prepareSymlinkedConfigFile(t *testing.T, path string) {
+	t.Helper()
+	target := path + ".target.json"
+	writeTestFile(t, target, "{}")
+	prepareConfigSymlink(t, path, target)
+}
+
+func prepareSymlinkedConfigDir(t *testing.T, path string) {
+	t.Helper()
+	target := path + ".target"
+	prepareConfigDir(t, target)
+	prepareConfigSymlink(t, path, target)
+}
+
+func prepareConfigDir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("mkdir %q: %v", path, err)
+	}
+}
+
+func prepareConfigFIFO(t *testing.T, path string) {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatalf("mkfifo %q: %v", path, err)
+	}
+}
+
+func prepareRegularConfigEntry(t *testing.T, path string) {
+	t.Helper()
+	writeTestFile(t, path, "not a directory")
+}
+
+func foreignUIDOwner() fileOwner {
+	return fileOwner{uid: os.Geteuid() + 1, gid: os.Getegid()}
+}
+
+func foreignGIDOwner() fileOwner {
+	return fileOwner{uid: os.Geteuid(), gid: os.Getegid() + 1}
+}
+
+func negativeOwner() fileOwner {
+	return fileOwner{uid: -1, gid: -1}
+}
+
+func failingFileStat(_ *os.File) (fs.FileInfo, error) {
+	return nil, errors.New("simulated fstat failure")
+}
+
+func failingOpenFile(_ string, _ int, _ fs.FileMode) (*os.File, error) {
+	return nil, errors.New("simulated open failure")
+}
+
+func closedOpenFile(path string, flag int, perm fs.FileMode) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Clean(path), flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	if closeErr := file.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	return file, nil
+}
+
+func writeOnlyOpenFile(path string, _ int, _ fs.FileMode) (*os.File, error) {
+	return os.OpenFile(filepath.Clean(path), os.O_WRONLY, 0)
+}
+
+func missingStatSys(_ fs.FileInfo) (*syscall.Stat_t, bool) {
+	return nil, false
+}
+
+func assertTrustedPathError(t *testing.T, err error, path, wantText string) {
+	t.Helper()
+
+	if err == nil {
+		t.Fatalf("expected %q to be rejected, got nil error", path)
+	}
+	if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), wantText) {
+		t.Fatalf("expected error naming %q and containing %q, got %v", path, wantText, err)
+	}
+}
+
+func openConfigTree(t *testing.T, path string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatalf("open tree %q: %v", path, err)
+	}
+	t.Cleanup(func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Errorf("close tree %q: %v", path, closeErr)
+		}
+	})
+	return root
+}
+
+func copyConfigTree(t *testing.T, source, target string) {
+	t.Helper()
+
+	sourceRoot := openConfigTree(t, source)
+	targetRoot := openConfigTree(t, target)
+
+	walkErr := filepath.WalkDir(source, func(walkPath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, relErr := filepath.Rel(source, walkPath)
+		if relErr != nil {
+			return relErr
+		}
+		if rel == "." {
+			return nil
+		}
+		if entry.IsDir() {
+			return targetRoot.Mkdir(rel, 0o700)
+		}
+		data, readErr := sourceRoot.ReadFile(rel)
+		if readErr != nil {
+			return readErr
+		}
+		return targetRoot.WriteFile(rel, data, 0o600)
+	})
+	if walkErr != nil {
+		t.Fatalf("copy tree %q to %q: %v", source, target, walkErr)
 	}
 }
 

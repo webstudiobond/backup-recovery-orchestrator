@@ -549,7 +549,12 @@ func TestRestoreDatabaseStep(t *testing.T) {
 				stepID   = tc.stepDBID
 			)
 			if tc.hasStackDB {
-				stackDBs = []config.DatabaseConfig{{ID: "db_main", Driver: "mariadb", Service: "pg"}}
+				stackDBs = []config.DatabaseConfig{{
+					ID:      "db_main",
+					Driver:  "mariadb",
+					Service: "pg",
+					Secrets: newTestSecrets(),
+				}}
 				if tc.explicitDBID {
 					stepID = stackDBs[0].ID
 				}

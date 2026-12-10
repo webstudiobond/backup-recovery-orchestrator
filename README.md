@@ -1,12 +1,19 @@
-# Backup & Recovery Orchestrator (bro)
+# Backup & Recovery Orchestrator (`bro`)
 
-bro orchestrates point-in-time backups, integrity verification, offsite replication, and disaster recovery for Docker Compose stacks on Debian-based Linux distributions. It requires systemd, LVM2, Docker Engine with Docker Compose v2, GNU tar, and zstd.
+[![CI](https://github.com/webstudiobond/backup-recovery-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/webstudiobond/backup-recovery-orchestrator/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/webstudiobond/backup-recovery-orchestrator?label=Release&include_prereleases)](https://github.com/webstudiobond/backup-recovery-orchestrator/releases)
+[![GitHub last commit](https://img.shields.io/github/last-commit/webstudiobond/backup-recovery-orchestrator)](https://github.com/webstudiobond/backup-recovery-orchestrator/commits/main)
+[![GitHub issues](https://img.shields.io/github/issues/webstudiobond/backup-recovery-orchestrator)](https://github.com/webstudiobond/backup-recovery-orchestrator/issues)
+[![GitHub repo size](https://img.shields.io/github/repo-size/webstudiobond/backup-recovery-orchestrator)](https://github.com/webstudiobond/backup-recovery-orchestrator)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+`bro` orchestrates point-in-time backups, integrity verification, offsite replication, and disaster recovery for Docker Compose stacks on Debian-based Linux distributions. It requires systemd, LVM2, Docker Engine with Docker Compose v2, GNU tar, and zstd.
 
 ## Motivation
 
 Production hosts across the [webstudiobond](https://github.com/webstudiobond), [underhax](https://github.com/underhax), and [cdua-org](https://github.com/cdua-org) ecosystems run a minimal set of system utilities, isolating all workloads inside Docker Compose stacks under strict Discretionary Access Control. Stack data resides on LVM volumes mounted with nodev, nosuid, and noexec, while containers operate with dropped capabilities and shell-less or scratch images. Edge traffic routes through [angie-docker-compose](https://github.com/webstudiobond/angie-docker-compose) to application stacks—such as [stalwart-docker](https://github.com/webstudiobond/stalwart-docker) and [wordpress-docker](https://github.com/webstudiobond/wordpress-docker)—backed by relational, document, key-value, embedded, or flat-file storage engines.
 
-bro was built to automate backups, disaster recovery, and DAC policy enforcement across this locked-down environment. It coordinates online streaming dumps for relational databases, captures atomic LVM snapshots of any stack directory or embedded store without service downtime, audits and applies DAC permissions directly on live hosts, synchronizes Angie virtual hosts and TLS certificates with backend services, and preserves exact numeric UIDs and GIDs during restoration.
+`bro` was built to automate backups, disaster recovery, and DAC policy enforcement across this locked-down environment. It coordinates online streaming dumps for relational databases, captures atomic LVM snapshots of any stack directory or embedded store without service downtime, audits and applies DAC permissions directly on live hosts, synchronizes Angie virtual hosts and TLS certificates with backend services, and preserves exact numeric UIDs and GIDs during restoration.
 
 ## Requirements
 
@@ -119,6 +126,8 @@ Set strict ownership and permissions:
 chown -R root:root /etc/bro
 find /etc/bro -type f -name "*.json" -exec chmod 0400 {} +
 ```
+
+`bro` verifies these settings whenever a command loads the configuration (`backup`, `selfbackup`, `sync`, `restore`, `dac`, and `config validate` or `config show`) and refuses to run with an error naming the offending path. `/etc/bro`, `conf.d`, and the optional `profiles` directory must be real directories owned by `root:root` with no permissions for group or others, and `config.json` plus every `*.json` file inside `conf.d` and `profiles` must be a regular file owned by `root:root` with no permissions for group or others. A symbolic link in place of any of these directories or files is rejected. `verify` applies the same check to `/etc/bro` and `config.json` only and falls back to default archive limits when the configuration is absent, while `version` and `help` never read the configuration.
 
 ### Systemd Service & Timer Setup
 

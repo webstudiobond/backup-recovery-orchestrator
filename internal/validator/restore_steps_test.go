@@ -150,6 +150,24 @@ func TestValidateRestoreStepCompose(t *testing.T) {
 			args:    []string{"arg_val"},
 			wantErr: false,
 		},
+		{
+			name:    "service shaped as an option",
+			service: "--privileged",
+			args:    []string{"flush"},
+			wantErr: true,
+		},
+		{
+			name:    "service containing whitespace",
+			service: "batch svc",
+			args:    []string{"migrate"},
+			wantErr: true,
+		},
+		{
+			name:    "valid with command",
+			service: "cron-worker",
+			command: []string{"sh", "-c", "sync"},
+			wantErr: false,
+		},
 	}
 
 	for idx, tc := range cases {
@@ -162,6 +180,102 @@ func TestValidateRestoreStepCompose(t *testing.T) {
 				Args:    tc.args,
 			}
 			err := validateRestoreStep(idx, &step, emptyDBs)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateRestoreStep() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateRestoreStepServices(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		action     string
+		services   []string
+		timeoutSec int
+		wantErr    bool
+	}{
+		{
+			name:   "compose_up without services starts everything",
+			action: config.RestoreActionComposeUp,
+		},
+		{
+			name:     "compose_restart with service names",
+			action:   config.RestoreActionComposeRestart,
+			services: []string{"pg-primary", "wp-cli"},
+		},
+		{
+			name:       "wait_healthy with default timeout",
+			action:     config.RestoreActionWaitHealthy,
+			services:   []string{"pg-primary"},
+			timeoutSec: 0,
+		},
+		{
+			name:       "wait_healthy with explicit timeout",
+			action:     config.RestoreActionWaitHealthy,
+			timeoutSec: 600,
+		},
+		{
+			name:       "compose_up ignores negative timeout",
+			action:     config.RestoreActionComposeUp,
+			timeoutSec: -1,
+		},
+		{
+			name:     "service shaped as an option",
+			action:   config.RestoreActionComposeUp,
+			services: []string{"--profile=*"},
+			wantErr:  true,
+		},
+		{
+			name:     "service starting with a dash",
+			action:   config.RestoreActionComposeRestart,
+			services: []string{"-u0"},
+			wantErr:  true,
+		},
+		{
+			name:     "service containing whitespace",
+			action:   config.RestoreActionWaitHealthy,
+			services: []string{"web svc"},
+			wantErr:  true,
+		},
+		{
+			name:     "service starting with a dot",
+			action:   config.RestoreActionComposeUp,
+			services: []string{".hidden"},
+			wantErr:  true,
+		},
+		{
+			name:     "service containing double dot",
+			action:   config.RestoreActionComposeUp,
+			services: []string{"web..1"},
+			wantErr:  true,
+		},
+		{
+			name:     "empty service name in list",
+			action:   config.RestoreActionComposeUp,
+			services: []string{""},
+			wantErr:  true,
+		},
+		{
+			name:       "wait_healthy with negative timeout",
+			action:     config.RestoreActionWaitHealthy,
+			timeoutSec: -30,
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			step := config.RestoreStep{
+				Action:     tc.action,
+				Services:   tc.services,
+				TimeoutSec: tc.timeoutSec,
+			}
+			err := validateRestoreStep(0, &step, nil)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("validateRestoreStep() error = %v, wantErr = %v", err, tc.wantErr)
 			}

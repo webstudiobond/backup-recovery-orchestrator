@@ -35,9 +35,7 @@ func resolveStack(global *GlobalConfig, profiles map[string]StackLayer, stack *S
 	if out.StackDir == "" {
 		out.StackDir = filepath.Join(DefaultHomeBaseDir, out.Name)
 	}
-	if out.ComposeFile == "" {
-		out.ComposeFile = filepath.Join(out.StackDir, DefaultComposeName)
-	}
+	out.ComposeFile = filepath.Join(out.StackDir, DefaultComposeName)
 	for i := range out.Databases {
 		if out.Databases[i].ID == "" && out.Databases[i].Service != "" {
 			out.Databases[i].ID = out.Databases[i].Service
@@ -88,9 +86,6 @@ func applyBasicLayer(out *StackConfig, layer *StackLayer) {
 	}
 	if layer.StackDir != "" {
 		out.StackDir = layer.StackDir
-	}
-	if layer.ComposeFile != "" {
-		out.ComposeFile = layer.ComposeFile
 	}
 	if layer.ZstdLevel != nil {
 		out.ZstdLevel = *layer.ZstdLevel

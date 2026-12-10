@@ -118,19 +118,89 @@ func TestValidateDestinations(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "rclone destination relative rclone config",
+			name: "rclone destination remote name shaped as an option",
 			dests: []config.DestinationConfig{
-				{Name: "rclone_rel_cfg", Type: config.DestTypeRclone, Remote: "cloud_s3:bucket/safe", RcloneConfig: "rclone.conf"},
+				{Name: "rclone_opt_name", Type: config.DestTypeRclone, Remote: "--log-file=/tmp/x:bucket"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "rclone destination remote name starting with a dot",
+			dests: []config.DestinationConfig{
+				{Name: "rclone_dot_name", Type: config.DestTypeRclone, Remote: ".hidden:bucket"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "rclone destination without remote name",
+			dests: []config.DestinationConfig{
+				{Name: "rclone_no_name", Type: config.DestTypeRclone, Remote: ":bucket/path"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "systemd unit without mount suffix",
+			dests: []config.DestinationConfig{
+				{Name: "unit_plain", Type: config.DestTypeFUSE, MountPoint: "/mnt/unit_plain", BackupDir: "/mnt/unit_plain/data", SystemdUnit: "cloud-primary"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "systemd unit that is a target",
+			dests: []config.DestinationConfig{
+				{Name: "unit_target", Type: config.DestTypeMount, MountPoint: "/mnt/unit_target", BackupDir: "/mnt/unit_target/data", SystemdUnit: "rescue.target"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "systemd unit pattern",
+			dests: []config.DestinationConfig{
+				{Name: "unit_glob", Type: config.DestTypeFUSE, MountPoint: "/mnt/unit_glob", BackupDir: "/mnt/unit_glob/data", SystemdUnit: "*.mount"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "systemd unit with path separators",
+			dests: []config.DestinationConfig{
+				{Name: "unit_slash", Type: config.DestTypeFUSE, MountPoint: "/mnt/unit_slash", BackupDir: "/mnt/unit_slash/data", SystemdUnit: "../../etc/systemd/system/mnt-evil.mount"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "systemd unit parent directory reference",
+			dests: []config.DestinationConfig{
+				{Name: "unit_dotdot", Type: config.DestTypeMount, MountPoint: "/mnt/unit_dotdot", BackupDir: "/mnt/unit_dotdot/data", SystemdUnit: ".."},
+			},
+			wantErr: true,
+		},
+		{
+			name: "systemd unit starting with a dash",
+			dests: []config.DestinationConfig{
+				{Name: "unit_dash", Type: config.DestTypeMount, MountPoint: "/mnt/unit_dash", BackupDir: "/mnt/unit_dash/data", SystemdUnit: "-.mount"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "cleanup remote starting with a dash",
+			dests: []config.DestinationConfig{
+				{Name: "cleanup_dash", Type: config.DestTypeFUSE, MountPoint: "/mnt/cleanup_dash", BackupDir: "/mnt/cleanup_dash/data", RcloneCleanupRemote: "-v"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "cleanup remote containing a colon",
+			dests: []config.DestinationConfig{
+				{Name: "cleanup_colon", Type: config.DestTypeDir, BackupDir: "/mnt/cleanup_colon", RcloneCleanupRemote: "remote:path"},
 			},
 			wantErr: true,
 		},
 		{
 			name: "valid mixed destination collection",
 			dests: []config.DestinationConfig{
-				{Name: "valid_fuse_dst", Type: config.DestTypeFUSE, MountPoint: "/mnt/fuse_abs", BackupDir: "/mnt/fuse_abs/data", RemoteCount: &validCount},
-				{Name: "valid_mount_dst", Type: config.DestTypeMount, MountPoint: "/mnt/nfs_abs", BackupDir: "/mnt/nfs_abs/data"},
+				{Name: "valid_fuse_dst", Type: config.DestTypeFUSE, MountPoint: "/mnt/fuse_abs", BackupDir: "/mnt/fuse_abs/data", RemoteCount: &validCount, SystemdUnit: "mnt-cloud\\x2dprimary.automount"},
+				{Name: "valid_mount_dst", Type: config.DestTypeMount, MountPoint: "/mnt/nfs_abs", BackupDir: "/mnt/nfs_abs/data", SystemdUnit: "mnt-nfs_abs.mount", RcloneCleanupRemote: "cloud-primary-enc"},
 				{Name: "valid_dir_dst", Type: config.DestTypeDir, BackupDir: "/var/backups_abs"},
-				{Name: "valid_rclone_dst", Type: config.DestTypeRclone, Remote: "remote_box:data/archive", RcloneConfig: "/etc/rclone/rclone.conf"},
+				{Name: "valid_rclone_dst", Type: config.DestTypeRclone, Remote: "remote_box:data/archive"},
 			},
 			wantErr: false,
 		},

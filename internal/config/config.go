@@ -38,6 +38,10 @@ const (
 	DestTypeRclone = "rclone"
 )
 
+// RcloneConfigPath is the fixed rclone configuration file passed explicitly to every rclone invocation, so the
+// credentials never depend on the HOME or XDG_CONFIG_HOME environment of the invoking session.
+const RcloneConfigPath = "/root/.config/rclone/rclone.conf"
+
 // GlobalConfig stores host-wide orchestrator paths, LVM defaults, retention rules, and offsite destinations.
 type GlobalConfig struct {
 	BackupRoot        string              `json:"backup_root"`
@@ -114,7 +118,6 @@ type DestinationConfig struct {
 	MountPoint          string `json:"mount_point"`
 	BackupDir           string `json:"backup_dir"`
 	Remote              string `json:"remote"`
-	RcloneConfig        string `json:"rclone_config"`
 	SystemdUnit         string `json:"systemd_unit"`
 	RcloneCleanupRemote string `json:"rclone_cleanup_remote"`
 	WaitTimeoutSec      int    `json:"wait_timeout_sec"`
@@ -176,15 +179,13 @@ type DBSecretsConfig struct {
 	PasswordFile string `json:"password_file"`
 }
 
-// DatabaseConfig describes an online database export and restore adapter for a stack.
+// DatabaseConfig describes an online database export and restore adapter whose credentials are read only from container secret files.
 type DatabaseConfig struct {
 	Secrets *DBSecretsConfig `json:"secrets"`
 	ID      string           `json:"id"`
 	Driver  string           `json:"driver"`
 	Service string           `json:"service"`
 	Host    string           `json:"host"`
-	DBUser  string           `json:"db_user"`
-	DBName  string           `json:"db_name"`
 }
 
 // StackReverseProxyConfig lists reverse-proxy domain configs, stream configs, and certificate directories owned by a stack.
@@ -228,7 +229,6 @@ type StackLayer struct {
 	Name                 string                      `json:"name"`
 	Extends              string                      `json:"extends"`
 	StackDir             string                      `json:"stack_dir"`
-	ComposeFile          string                      `json:"compose_file"`
 	Destinations         []string                    `json:"destinations"`
 	DAC                  []DACRule                   `json:"dac"`
 	HostFiles            []HostFileConfig            `json:"host_files"`
@@ -236,7 +236,8 @@ type StackLayer struct {
 	RestoreSteps         []RestoreStep               `json:"restore_steps"`
 }
 
-// StackConfig is the resolved effective configuration for a single stack.
+// StackConfig is the resolved effective configuration for a single stack. ComposeFile is always derived from StackDir
+// and never read from configuration input.
 type StackConfig struct {
 	Vars                 map[string]string           `json:"vars,omitempty"`
 	ReverseProxyProvider *ReverseProxyProviderConfig `json:"reverse_proxy_provider,omitempty"`

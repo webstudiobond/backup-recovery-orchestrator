@@ -23,7 +23,7 @@ func (m *Manager) syncArchiveRclone(ctx context.Context, dest *config.Destinatio
 
 	archiveName := filepath.Base(cleanSrc)
 	stackRemoteDir := rcloneStackTarget(dest.Remote, stackName)
-	remoteEntries, listErr := m.listRcloneStackFiles(ctx, dest, stackRemoteDir, stackName)
+	remoteEntries, listErr := m.listRcloneStackFiles(ctx, stackRemoteDir, stackName)
 	if listErr != nil {
 		return SyncResult{}, listErr
 	}
@@ -32,13 +32,13 @@ func (m *Manager) syncArchiveRclone(ctx context.Context, dest *config.Destinatio
 	if existingSize, exists := remoteEntries[archiveName]; exists && existingSize == srcInfo.Size() {
 		res.Skipped = append(res.Skipped, archiveName)
 	} else {
-		if copyErr := m.copyFileRclone(ctx, dest, cleanSrc, stackRemoteDir+"/"+archiveName); copyErr != nil {
+		if copyErr := m.copyFileRclone(ctx, cleanSrc, stackRemoteDir+"/"+archiveName); copyErr != nil {
 			return SyncResult{}, copyErr
 		}
 		res.Copied = append(res.Copied, archiveName)
 	}
 
-	pruned, pruneErr := m.pruneRcloneStack(ctx, dest, stackRemoteDir, stackName, remoteKeepCount)
+	pruned, pruneErr := m.pruneRcloneStack(ctx, stackRemoteDir, stackName, remoteKeepCount)
 	if pruneErr != nil {
 		return res, pruneErr
 	}
@@ -61,7 +61,7 @@ func (m *Manager) syncStackRclone(ctx context.Context, dest *config.DestinationC
 	}
 
 	stackRemoteDir := rcloneStackTarget(dest.Remote, stackName)
-	remoteEntries, listErr := m.listRcloneStackFiles(ctx, dest, stackRemoteDir, stackName)
+	remoteEntries, listErr := m.listRcloneStackFiles(ctx, stackRemoteDir, stackName)
 	if listErr != nil {
 		return SyncResult{}, listErr
 	}
@@ -77,13 +77,13 @@ func (m *Manager) syncStackRclone(ctx context.Context, dest *config.DestinationC
 			res.Skipped = append(res.Skipped, name)
 			continue
 		}
-		if copyErr := m.copyFileRclone(ctx, dest, srcPath, stackRemoteDir+"/"+name); copyErr != nil {
+		if copyErr := m.copyFileRclone(ctx, srcPath, stackRemoteDir+"/"+name); copyErr != nil {
 			return res, copyErr
 		}
 		res.Copied = append(res.Copied, name)
 	}
 
-	pruned, pruneErr := m.pruneRcloneStack(ctx, dest, stackRemoteDir, stackName, remoteKeepCount)
+	pruned, pruneErr := m.pruneRcloneStack(ctx, stackRemoteDir, stackName, remoteKeepCount)
 	if pruneErr != nil {
 		return res, pruneErr
 	}
@@ -91,19 +91,19 @@ func (m *Manager) syncStackRclone(ctx context.Context, dest *config.DestinationC
 	return res, nil
 }
 
-func (m *Manager) copyFileRclone(ctx context.Context, dest *config.DestinationConfig, srcPath, remoteTarget string) error {
-	if err := m.runRclone(ctx, dest.RcloneConfig, "copyto", srcPath, remoteTarget); err != nil {
+func (m *Manager) copyFileRclone(ctx context.Context, srcPath, remoteTarget string) error {
+	if err := m.runRclone(ctx, "copyto", "--", srcPath, remoteTarget); err != nil {
 		return fmt.Errorf("rclone copyto %q: %w", remoteTarget, err)
 	}
 	return nil
 }
 
-func (m *Manager) pruneRcloneStack(ctx context.Context, dest *config.DestinationConfig, stackRemoteDir, stackName string, keepCount int) ([]string, error) {
+func (m *Manager) pruneRcloneStack(ctx context.Context, stackRemoteDir, stackName string, keepCount int) ([]string, error) {
 	if keepCount < 0 {
 		return nil, nil
 	}
 
-	entries, err := m.listRcloneStackFiles(ctx, dest, stackRemoteDir, stackName)
+	entries, err := m.listRcloneStackFiles(ctx, stackRemoteDir, stackName)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (m *Manager) pruneRcloneStack(ctx context.Context, dest *config.Destination
 	pruned := make([]string, 0, len(expired))
 	for _, fileName := range expired {
 		target := stackRemoteDir + "/" + fileName
-		if delErr := m.runRclone(ctx, dest.RcloneConfig, "deletefile", target); delErr != nil {
+		if delErr := m.runRclone(ctx, "deletefile", "--", target); delErr != nil {
 			return pruned, fmt.Errorf("rclone deletefile %q: %w", target, delErr)
 		}
 		pruned = append(pruned, fileName)
@@ -130,8 +130,8 @@ func (m *Manager) pruneRcloneStack(ctx context.Context, dest *config.Destination
 	return pruned, nil
 }
 
-func (m *Manager) listRcloneStackFiles(ctx context.Context, dest *config.DestinationConfig, stackRemoteDir, stackName string) (map[string]int64, error) {
-	out, err := m.outputRclone(ctx, dest.RcloneConfig, "lsf", "--files-only", "--format", "sp", "--separator", ";", stackRemoteDir)
+func (m *Manager) listRcloneStackFiles(ctx context.Context, stackRemoteDir, stackName string) (map[string]int64, error) {
+	out, err := m.outputRclone(ctx, "lsf", "--files-only", "--format", "sp", "--separator", ";", "--", stackRemoteDir)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "directory not found") {
 			return map[string]int64{}, nil
@@ -162,20 +162,20 @@ func (m *Manager) listRcloneStackFiles(ctx context.Context, dest *config.Destina
 	return files, nil
 }
 
-func (m *Manager) runRclone(ctx context.Context, rcloneConfig string, args ...string) error {
+func (m *Manager) runRclone(ctx context.Context, args ...string) error {
 	if err := m.Runner.Run(ctx, &cmdexec.Spec{
 		Name: cmdexec.BinRclone,
-		Args: rcloneConfigPrefix(rcloneConfig, args...),
+		Args: rcloneArgs(args...),
 	}); err != nil {
 		return fmt.Errorf("run rclone: %w", err)
 	}
 	return nil
 }
 
-func (m *Manager) outputRclone(ctx context.Context, rcloneConfig string, args ...string) ([]byte, error) {
+func (m *Manager) outputRclone(ctx context.Context, args ...string) ([]byte, error) {
 	out, err := m.Runner.Output(ctx, &cmdexec.Spec{
 		Name: cmdexec.BinRclone,
-		Args: rcloneConfigPrefix(rcloneConfig, args...),
+		Args: rcloneArgs(args...),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("output rclone: %w", err)
@@ -191,12 +191,8 @@ func rcloneStackTarget(baseRemote, stackName string) string {
 	return trimmed + "/" + stackName
 }
 
-func rcloneConfigPrefix(rcloneConfig string, args ...string) []string {
-	if strings.TrimSpace(rcloneConfig) == "" {
-		return args
-	}
+func rcloneArgs(args ...string) []string {
 	prefixed := make([]string, 0, 2+len(args))
-	prefixed = append(prefixed, "--config", rcloneConfig)
-	prefixed = append(prefixed, args...)
-	return prefixed
+	prefixed = append(prefixed, "--config", config.RcloneConfigPath)
+	return append(prefixed, args...)
 }
