@@ -115,11 +115,6 @@ func TestValidateStackConfig(t *testing.T) {
 			wantErr: "zstd_level",
 		},
 		{
-			name:    "delegated lvm error",
-			modify:  func(c *config.StackConfig) { c.LVM.VGName = "" },
-			wantErr: "validate stack lvm",
-		},
-		{
 			name:    "delegated retention error",
 			modify:  func(c *config.StackConfig) { c.Retention.LocalCount = 0 },
 			wantErr: "validate stack retention",

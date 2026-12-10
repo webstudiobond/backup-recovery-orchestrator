@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,37 +29,6 @@ func TestNewEngine(t *testing.T) {
 	}
 	if engine.Now == nil || engine.Now().IsZero() {
 		t.Fatal("expected valid Now function in NewEngine")
-	}
-}
-
-func TestStackSnapshotSubpath(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		stackDir string
-		want     string
-	}{
-		{
-			name:     "home_prefix_path",
-			stackDir: "/home/user1/site",
-			want:     "user1/site",
-		},
-		{
-			name:     "non_home_fallback_path",
-			stackDir: "/srv/apps/site",
-			want:     "site",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := stackSnapshotSubpath(tt.stackDir)
-			if got != tt.want {
-				t.Fatalf("stackSnapshotSubpath(%q) = %q, want %q", tt.stackDir, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -128,7 +99,7 @@ func TestArchiveStackFiles(t *testing.T) {
 		ExcludesFile: "/etc/bro/rules/app-excludes.conf",
 		Excludes:     []string{"*.tmp", "cache/*"},
 	}
-	res, err := engine.ArchiveStackFiles(ctx, snapMount, "/home/site1", &filesCfg, 9, filesOut)
+	res, err := engine.ArchiveStackFiles(ctx, snapMount, "site1", &filesCfg, 9, filesOut)
 	if err != nil {
 		t.Fatalf("ArchiveStackFiles error: %v", err)
 	}
@@ -146,6 +117,9 @@ func TestArchiveStackFiles(t *testing.T) {
 	tarCall, ok := findRecordedCall(runner.calls, "tar")
 	if !ok || !slices.Contains(tarCall.args, "--") || !slices.Contains(tarCall.args, "--exclude=cache/*") {
 		t.Fatalf("expected tar -- --exclude=cache/* call, got %+v", runner.calls)
+	}
+	if !recordedArgEquals(tarCall, "-C", filepath.Join(snapMount, "site1")) {
+		t.Fatalf("expected tar to read the stack directory inside the snapshot mount, got %+v", tarCall.args)
 	}
 	if slices.Contains(tarCall.args, "--hard-dereference") {
 		t.Fatalf("did not expect --hard-dereference flag in tar call, got %+v", tarCall.args)
@@ -175,7 +149,7 @@ func TestArchiveStackFilesNoWildcardsMatchSlash(t *testing.T) {
 		NoWildcardsMatchSlash: true,
 		Excludes:              []string{"./tuwunel/data/*.sst"},
 	}
-	if _, err := engine.ArchiveStackFiles(ctx, snapMount, "/home/site_slash", &filesNoSlashCfg, 9, filesOut); err != nil {
+	if _, err := engine.ArchiveStackFiles(ctx, snapMount, "site_slash", &filesNoSlashCfg, 9, filesOut); err != nil {
 		t.Fatalf("ArchiveStackFiles with no-wildcards-match-slash error: %v", err)
 	}
 	tarCall, ok := findRecordedCall(runner.calls, "tar")
@@ -203,7 +177,7 @@ func TestArchiveStackFilesSanitizerWarnings(t *testing.T) {
 		}),
 	}
 	warnEngine := NewEngine(fifoRunner)
-	warnRes, warnErr := warnEngine.ArchiveStackFilesWithLimits(ctx, snapMount, "/home/site2", &config.FilesConfig{}, 6, filesOut, 4096)
+	warnRes, warnErr := warnEngine.ArchiveStackFilesWithLimits(ctx, snapMount, "site2", &config.FilesConfig{}, 6, filesOut, 4096)
 	if warnErr != nil {
 		t.Fatalf("ArchiveStackFilesWithLimits error: %v", warnErr)
 	}
@@ -287,16 +261,16 @@ func TestArchiveStackFilesErrors(t *testing.T) {
 	cancel()
 
 	tests := []struct {
-		runnerErr  error
-		ctx        context.Context
-		name       string
-		snapMount  string
-		stackDir   string
-		outDir     string
-		excludes   []string
-		skipWrite  bool
-		writeEmpty bool
-		wantErr    bool
+		runnerErr   error
+		ctx         context.Context
+		name        string
+		snapMount   string
+		stackRelDir string
+		outDir      string
+		excludes    []string
+		skipWrite   bool
+		writeEmpty  bool
+		wantErr     bool
 	}{
 		{
 			name:    "canceled_stack_context",
@@ -312,12 +286,12 @@ func TestArchiveStackFilesErrors(t *testing.T) {
 			wantErr:   true,
 		},
 		{
-			name:      "snap_source_is_file",
-			ctx:       context.Background(),
-			snapMount: root,
-			stackDir:  "/home/file_snap",
-			outDir:    filepath.Join(root, "out3"),
-			wantErr:   true,
+			name:        "snap_source_is_file",
+			ctx:         context.Background(),
+			snapMount:   root,
+			stackRelDir: "file_snap",
+			outDir:      filepath.Join(root, "out3"),
+			wantErr:     true,
 		},
 		{
 			name:    "mkdir_outpath_failure",
@@ -326,9 +300,8 @@ func TestArchiveStackFilesErrors(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:     "empty_excludes_and_non_home_stack",
+			name:     "empty_excludes_skipped",
 			ctx:      context.Background(),
-			stackDir: "/srv/site",
 			outDir:   filepath.Join(root, "out4"),
 			excludes: []string{"", "   ", "*.bak"},
 			wantErr:  false,
@@ -373,17 +346,73 @@ func TestArchiveStackFilesErrors(t *testing.T) {
 			if snapMount == "" {
 				snapMount = validSnapMount
 			}
-			stackDir := tt.stackDir
-			if stackDir == "" {
-				stackDir = "/home/site"
+			stackRelDir := tt.stackRelDir
+			if stackRelDir == "" {
+				stackRelDir = "site"
 			}
 
 			outPath := filepath.Join(tt.outDir, "archive.tar.zst")
-			_, err := engine.ArchiveStackFiles(tt.ctx, snapMount, stackDir, cfg, 3, outPath)
+			_, err := engine.ArchiveStackFiles(tt.ctx, snapMount, stackRelDir, cfg, 3, outPath)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("ArchiveStackFiles error = %v, wantErr = %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestArchiveStackFilesRejectsUnsafeStackRelDir(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	snapMount := filepath.Join(root, "mnt_snap")
+	if err := os.MkdirAll(filepath.Join(snapMount, "site"), 0o750); err != nil {
+		t.Fatalf("mkdir snap source: %v", err)
+	}
+
+	cases := []struct {
+		wantErrText string
+		inputs      []string
+	}{
+		{
+			wantErrText: "must not be empty",
+			inputs:      []string{""},
+		},
+		{
+			wantErrText: "must name a subdirectory",
+			inputs:      []string{"."},
+		},
+		{
+			wantErrText: "must be a relative path inside its base directory",
+			inputs:      []string{"..", "../mnt_snap/site", "/home/site"},
+		},
+		{
+			wantErrText: "must be a clean canonical path",
+			inputs:      []string{"./site"},
+		},
+		{
+			wantErrText: "contains control character",
+			inputs:      []string{"site\n"},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, stackRelDir := range tc.inputs {
+			t.Run(fmt.Sprintf("unsafe_%q", stackRelDir), func(t *testing.T) {
+				t.Parallel()
+
+				runner := &fakeArchiveRunner{}
+				engine := NewEngine(runner)
+				outPath := filepath.Join(t.TempDir(), "archive.tar.zst")
+
+				_, err := engine.ArchiveStackFiles(context.Background(), snapMount, stackRelDir, &config.FilesConfig{}, 3, outPath)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrText) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErrText, err)
+				}
+				if _, ran := findRecordedCall(runner.calls, "tar"); ran {
+					t.Fatalf("expected tar not to run for unsafe stack directory %q", stackRelDir)
+				}
+			})
+		}
 	}
 }
 

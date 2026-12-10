@@ -11,6 +11,7 @@ import (
 
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/safepath"
 )
 
 // Engine packages and verifies modular uncompressed TAR backup containers.
@@ -30,25 +31,26 @@ func NewEngine(runner cmdexec.Runner) *Engine {
 	}
 }
 
-// ArchiveStackFiles creates a sanitized zstd-compressed tar archive of stackDir from inside the LVM snapshot mount
+// ArchiveStackFiles creates a sanitized zstd-compressed tar archive of stackRelDir from inside the LVM snapshot mount
 // using default stream limits.
 func (e *Engine) ArchiveStackFiles(
 	ctx context.Context,
 	snapshotMount string,
-	stackDir string,
+	stackRelDir string,
 	filesCfg *config.FilesConfig,
 	zstdLevel int,
 	outPath string,
 ) (StackArchiveResult, error) {
-	return e.ArchiveStackFilesWithLimits(ctx, snapshotMount, stackDir, filesCfg, zstdLevel, outPath, 0)
+	return e.ArchiveStackFilesWithLimits(ctx, snapshotMount, stackRelDir, filesCfg, zstdLevel, outPath, 0)
 }
 
-// ArchiveStackFilesWithLimits creates a sanitized zstd-compressed tar archive of stackDir from inside the LVM snapshot
-// mount under the provided uncompressed byte ceiling.
+// ArchiveStackFilesWithLimits creates a sanitized zstd-compressed tar archive of stackRelDir from inside the LVM
+// snapshot mount under the provided uncompressed byte ceiling. The stack directory is addressed relative to the mount,
+// because the snapshot mirrors the home volume root and never the host directory tree itself.
 func (e *Engine) ArchiveStackFilesWithLimits(
 	ctx context.Context,
 	snapshotMount string,
-	stackDir string,
+	stackRelDir string,
 	filesCfg *config.FilesConfig,
 	zstdLevel int,
 	outPath string,
@@ -57,8 +59,11 @@ func (e *Engine) ArchiveStackFilesWithLimits(
 	if err := ctx.Err(); err != nil {
 		return StackArchiveResult{}, fmt.Errorf("context canceled before archiving stack files: %w", err)
 	}
+	if err := safepath.ValidateRelDir(stackRelDir, "snapshot stack directory"); err != nil {
+		return StackArchiveResult{}, fmt.Errorf("validate snapshot stack directory: %w", err)
+	}
 
-	snapSourceDir := filepath.Join(filepath.Clean(snapshotMount), stackSnapshotSubpath(stackDir))
+	snapSourceDir := filepath.Join(filepath.Clean(snapshotMount), stackRelDir)
 	info, statErr := os.Stat(snapSourceDir)
 	if statErr != nil || !info.IsDir() {
 		return StackArchiveResult{}, fmt.Errorf("snapshot source directory %q not found: %w", snapSourceDir, statErr)
@@ -164,15 +169,6 @@ func validateHostRelPath(cleanPath, tarRel string) error {
 		return fmt.Errorf("unsafe host_file path %q", cleanPath)
 	}
 	return nil
-}
-
-func stackSnapshotSubpath(stackDir string) string {
-	clean := filepath.Clean(stackDir)
-	homePrefix := config.DefaultHomeBaseDir + string(filepath.Separator)
-	if sub, ok := strings.CutPrefix(clean, homePrefix); ok {
-		return sub
-	}
-	return filepath.Base(clean)
 }
 
 func ensureNonEmptyFile(path string) error {

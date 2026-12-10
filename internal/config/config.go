@@ -69,17 +69,9 @@ func (g *GlobalConfig) EffectiveMaxUncompressedGB() uint64 {
 	return max(uint64(DefaultMaxUncompressedGB), archiveGB)
 }
 
-// LVMConfig identifies the volume group, origin logical volume, and temporary snapshot mount target.
+// LVMConfig identifies the volume group, the home logical volume, and the temporary snapshot mount target of a host.
+// Every stack resides on this volume, so the layout is declared once globally and inherited by all stacks.
 type LVMConfig struct {
-	VGName       string `json:"vg_name"`
-	LVName       string `json:"lv_name"`
-	SnapshotName string `json:"snapshot_name"`
-	SnapshotSize string `json:"snapshot_size"`
-	MountPoint   string `json:"mount_point"`
-}
-
-// LVMOverride permits a single stack to override selected LVM snapshot parameters such as allocation size.
-type LVMOverride struct {
 	VGName       string `json:"vg_name"`
 	LVName       string `json:"lv_name"`
 	SnapshotName string `json:"snapshot_name"`
@@ -220,7 +212,6 @@ type StackLayer struct {
 	ZstdLevel            *int                        `json:"zstd_level"`
 	MinFreeGB            *uint64                     `json:"min_free_gb"`
 	Retention            *RetentionOverride          `json:"retention"`
-	LVM                  *LVMOverride                `json:"lvm"`
 	Files                *FilesConfig                `json:"files"`
 	Hooks                *HooksConfig                `json:"hooks"`
 	ReverseProxyProvider *ReverseProxyProviderConfig `json:"reverse_proxy_provider"`
@@ -228,7 +219,6 @@ type StackLayer struct {
 	Vars                 map[string]string           `json:"vars,omitempty"`
 	Name                 string                      `json:"name"`
 	Extends              string                      `json:"extends"`
-	StackDir             string                      `json:"stack_dir"`
 	Destinations         []string                    `json:"destinations"`
 	DAC                  []DACRule                   `json:"dac"`
 	HostFiles            []HostFileConfig            `json:"host_files"`
@@ -236,8 +226,9 @@ type StackLayer struct {
 	RestoreSteps         []RestoreStep               `json:"restore_steps"`
 }
 
-// StackConfig is the resolved effective configuration for a single stack. ComposeFile is always derived from StackDir
-// and never read from configuration input.
+// StackConfig is the resolved effective configuration for a single stack. StackDir is always derived from the stack
+// name and ComposeFile from StackDir; neither is read from configuration input, because every stack is the home
+// directory of its dedicated unprivileged account under DefaultHomeBaseDir.
 type StackConfig struct {
 	Vars                 map[string]string           `json:"vars,omitempty"`
 	ReverseProxyProvider *ReverseProxyProviderConfig `json:"reverse_proxy_provider,omitempty"`

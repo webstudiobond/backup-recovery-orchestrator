@@ -279,7 +279,7 @@ func (o *Orchestrator) snapshotAndArchiveFiles(
 		return 0, fmt.Errorf("run post_snapshot hooks: %w", hookErr)
 	}
 
-	res, archErr := o.Archive.ArchiveStackFilesWithLimits(ctx, stack.LVM.MountPoint, stack.StackDir, &stack.Files, stack.ZstdLevel, filesOut, maxUncompressedBytes)
+	res, archErr := o.Archive.ArchiveStackFilesWithLimits(ctx, stack.LVM.MountPoint, stack.Name, &stack.Files, stack.ZstdLevel, filesOut, maxUncompressedBytes)
 	if archErr != nil {
 		return 0, fmt.Errorf("archive snapshot files: %w", archErr)
 	}

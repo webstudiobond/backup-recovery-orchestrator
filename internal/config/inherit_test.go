@@ -1,6 +1,8 @@
 package config
 
 import (
+	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -14,17 +16,11 @@ func TestApplyBasicLayer(t *testing.T) {
 
 	out := StackConfig{}
 	layer := StackLayer{
-		Enabled:   &enabled,
-		User:      &user,
-		StackDir:  "/opt/stacks/app",
-		ZstdLevel: &zstd,
-		MinFreeGB: &minFree,
-		Retention: &RetentionOverride{
-			LocalCount: &zstd,
-		},
-		LVM: &LVMOverride{
-			VGName: "vg_override",
-		},
+		Enabled:      &enabled,
+		User:         &user,
+		ZstdLevel:    &zstd,
+		MinFreeGB:    &minFree,
+		Retention:    &RetentionOverride{LocalCount: &zstd},
 		Destinations: []string{"dest_a"},
 	}
 
@@ -36,9 +32,6 @@ func TestApplyBasicLayer(t *testing.T) {
 	if out.User.Name != "custom_user" {
 		t.Fatalf("expected user custom_user, got %q", out.User.Name)
 	}
-	if out.StackDir != "/opt/stacks/app" {
-		t.Fatalf("expected stack dir /opt/stacks/app, got %q", out.StackDir)
-	}
 	if out.ZstdLevel != zstd {
 		t.Fatalf("expected zstd level %d, got %d", zstd, out.ZstdLevel)
 	}
@@ -47,9 +40,6 @@ func TestApplyBasicLayer(t *testing.T) {
 	}
 	if out.Retention.LocalCount != zstd {
 		t.Fatalf("expected retention local count %d, got %d", zstd, out.Retention.LocalCount)
-	}
-	if out.LVM.VGName != "vg_override" {
-		t.Fatalf("expected lvm vg_name vg_override, got %q", out.LVM.VGName)
 	}
 	if len(out.Destinations) != 1 || out.Destinations[0] != "dest_a" {
 		t.Fatalf("unexpected destinations: %v", out.Destinations)
@@ -121,56 +111,37 @@ func TestApplyRetentionOverride(t *testing.T) {
 	}
 }
 
-func TestApplyLVMOverride(t *testing.T) {
+func TestResolveStackDerivesHomeLayout(t *testing.T) {
 	t.Parallel()
 
+	global := &GlobalConfig{
+		ZstdLevel: 6,
+		LVM: LVMConfig{
+			VGName:       "vg_home",
+			LVName:       "lv_home",
+			SnapshotName: "home_snap",
+			SnapshotSize: "10G",
+			MountPoint:   "/mnt/home_snap",
+		},
+	}
+	profiles := map[string]StackLayer{
+		"base-docker": {Files: &FilesConfig{Excludes: []string{"*.cache"}}},
+	}
+
 	cases := []struct {
-		dst      LVMConfig
-		src      LVMOverride
-		expected LVMConfig
-		name     string
+		name         string
+		stack        StackLayer
+		wantExcludes []string
 	}{
 		{
-			dst: LVMConfig{
-				VGName:       "old_vg",
-				LVName:       "old_lv",
-				SnapshotName: "old_snap",
-				SnapshotSize: "10G",
-				MountPoint:   "/mnt/old",
-			},
-			src: LVMOverride{
-				VGName:       "new_vg",
-				LVName:       "new_lv",
-				SnapshotName: "new_snap",
-				SnapshotSize: "20G",
-				MountPoint:   "/mnt/new",
-			},
-			expected: LVMConfig{
-				VGName:       "new_vg",
-				LVName:       "new_lv",
-				SnapshotName: "new_snap",
-				SnapshotSize: "20G",
-				MountPoint:   "/mnt/new",
-			},
-			name: "override all lvm parameters",
+			name:         "stack without profile",
+			stack:        StackLayer{Name: "portal"},
+			wantExcludes: nil,
 		},
 		{
-			dst: LVMConfig{
-				VGName:       "base_vg",
-				LVName:       "base_lv",
-				SnapshotName: "base_snap",
-				SnapshotSize: "15G",
-				MountPoint:   "/mnt/base",
-			},
-			src: LVMOverride{},
-			expected: LVMConfig{
-				VGName:       "base_vg",
-				LVName:       "base_lv",
-				SnapshotName: "base_snap",
-				SnapshotSize: "15G",
-				MountPoint:   "/mnt/base",
-			},
-			name: "empty override preserves destination values",
+			name:         "stack extending a profile",
+			stack:        StackLayer{Name: "vault", Extends: "base-docker"},
+			wantExcludes: []string{"*.cache"},
 		},
 	}
 
@@ -178,11 +149,24 @@ func TestApplyLVMOverride(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			dstCopy := tc.dst
-			applyLVMOverride(&dstCopy, &tc.src)
+			out, err := resolveStack(global, profiles, &tc.stack)
+			if err != nil {
+				t.Fatalf("resolveStack unexpected error: %v", err)
+			}
 
-			if dstCopy != tc.expected {
-				t.Fatalf("expected lvm %+v, got %+v", tc.expected, dstCopy)
+			wantDir := filepath.Join(DefaultHomeBaseDir, tc.stack.Name)
+			if out.StackDir != wantDir || out.ComposeFile != filepath.Join(wantDir, DefaultComposeName) {
+				t.Fatalf("expected stack directory derived from name (dir=%q compose=%q), got dir=%q compose=%q",
+					wantDir, filepath.Join(wantDir, DefaultComposeName), out.StackDir, out.ComposeFile)
+			}
+			if out.LVM != global.LVM {
+				t.Fatalf("expected stack to inherit global lvm %+v, got %+v", global.LVM, out.LVM)
+			}
+			if out.ZstdLevel != global.ZstdLevel {
+				t.Fatalf("expected stack to inherit global zstd level %d, got %d", global.ZstdLevel, out.ZstdLevel)
+			}
+			if !slices.Equal(out.Files.Excludes, tc.wantExcludes) {
+				t.Fatalf("expected excludes %v, got %v", tc.wantExcludes, out.Files.Excludes)
 			}
 		})
 	}

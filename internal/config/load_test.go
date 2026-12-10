@@ -153,7 +153,6 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
 
 	writeTestFile(t, filepath.Join(root, "conf.d", "edge-proxy.json"), `{
   "user": { "name": "edge", "uid": 1020, "gid": 1020 },
-  "stack_dir": "/srv/edge-proxy",
   "reverse_proxy_provider": {
     "type": "angie",
     "service_name": "angie-edge",
@@ -189,8 +188,8 @@ func TestLoadBundleWithProfilesAndOverrides(t *testing.T) {
 	assertBetaStack(t, &bundle.Stacks[1])
 
 	edgeProxy, ok := bundle.StackByName("edge-proxy")
-	if !ok || edgeProxy.ComposeFile != "/srv/edge-proxy/docker-compose.yaml" {
-		t.Fatalf("expected compose file derived from custom stack_dir, got %+v", edgeProxy)
+	if !ok || edgeProxy.ComposeFile != "/home/edge-proxy/docker-compose.yaml" {
+		t.Fatalf("expected stack paths derived from the stack name, got %+v", edgeProxy)
 	}
 
 	found, ok := bundle.StackByName("app-alpha")
@@ -471,6 +470,32 @@ func TestLoadBundleIntegrityErrors(t *testing.T) {
 			globalJSON:  baseGlobal,
 			singleStack: `{"compose_file": "/etc/docker-compose.yaml"}`,
 			errContains: `unknown field "compose_file"`,
+		},
+		{
+			name:        "removed stack_dir field rejected in stack config",
+			globalJSON:  baseGlobal,
+			singleStack: `{"stack_dir": "/srv/edge-proxy"}`,
+			errContains: `unknown field "stack_dir"`,
+		},
+		{
+			name:        "removed lvm block rejected in stack config",
+			globalJSON:  baseGlobal,
+			singleStack: `{"lvm": {"vg_name": "vg_other", "lv_name": "lv_other", "snapshot_name": "other_snap", "snapshot_size": "5G", "mount_point": "/mnt/other"}}`,
+			errContains: `unknown field "lvm"`,
+		},
+		{
+			name:        "removed stack_dir field rejected in profile",
+			globalJSON:  baseGlobal,
+			profiles:    map[string]string{"base.json": `{"stack_dir": "/srv/edge-proxy"}`},
+			singleStack: `{"extends": "base"}`,
+			errContains: `unknown field "stack_dir"`,
+		},
+		{
+			name:        "removed lvm block rejected in profile",
+			globalJSON:  baseGlobal,
+			profiles:    map[string]string{"base.json": `{"lvm": {"snapshot_size": "5G"}}`},
+			singleStack: `{"extends": "base"}`,
+			errContains: `unknown field "lvm"`,
 		},
 		{
 			name:        "removed rclone_config field rejected in global config",

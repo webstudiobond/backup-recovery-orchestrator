@@ -9,7 +9,6 @@ import (
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/database"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/hooks"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/identifier"
-	"github.com/webstudiobond/backup-recovery-orchestrator/internal/lvm"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/reverseproxy"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/safepath"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/storage"
@@ -21,9 +20,6 @@ func validateStackConfig(cfg *config.StackConfig, knownDests map[string]struct{}
 	}
 	if err := validateZstdLevel(cfg.ZstdLevel); err != nil {
 		return err
-	}
-	if err := lvm.ValidateConfig(&cfg.LVM); err != nil {
-		return fmt.Errorf("validate stack lvm: %w", err)
 	}
 	if err := storage.ValidateRetention(cfg.Retention, knownDests); err != nil {
 		return fmt.Errorf("validate stack retention: %w", err)

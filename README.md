@@ -19,7 +19,7 @@ Production hosts across the [webstudiobond](https://github.com/webstudiobond), [
 
 - Operating System: Linux (Debian, Ubuntu, or derivatives) with systemd.
 - Kernel: `dm_snapshot` module loaded.
-- Storage: LVM2 (`lvcreate`, `lvremove`, `lvs`). Stack data directories must reside on an LVM logical volume with unallocated space in the volume group for snapshot allocation.
+- Storage: LVM2 (`lvcreate`, `lvremove`, `lvs`). `/home` must be its own LVM logical volume with unallocated space in the volume group for snapshot allocation: every stack lives in `/home/<stack_name>`, the home directory of its dedicated unprivileged account.
 - Container Runtime: Docker Engine with the Docker Compose v2 plugin (`docker compose`).
 - System Utilities: GNU `tar`, `zstd`, `mount`, `umount`, `mountpoint` (util-linux), `useradd`, `groupadd` (shadow/passwd).
 - Optional:
@@ -119,6 +119,8 @@ chmod 0400 /etc/bro/config.json
 Profiles under `profiles/` are optional and exist to eliminate duplication when running multiple instances of the same service type (for example, hosting multiple WordPress sites on one server). When multiple stacks share identical file exclusion lists, database dump mechanics, or DAC permissions, extract that common logic into a profile. The repository and package provide [`wordpress.json`](examples/etc/bro/profiles/wordpress.json) under `/usr/share/doc/bro/examples/etc/bro/profiles/wordpress.json` as a reference example demonstrating shared rules for WordPress instances. If your host runs distinct, non-repeating workloads, you do not need to create any profiles.
 
 Create a JSON declaration under `conf.d/` for each Docker Compose stack you want `bro` to manage. Stacks can inherit a profile using `"extends": "<profile_name>"`—for example, [`site1.json`](examples/etc/bro/conf.d/site1.json) extends `wordpress`, inheriting all database dump rules and file exclusions while declaring only site-specific attributes (the host user UID/GID and domain mappings). Stacks without shared logic define their complete specification directly (reference templates: [`angie.json`](examples/etc/bro/conf.d/angie.json), [`stalwart.json`](examples/etc/bro/conf.d/stalwart.json)).
+
+The stack directory is always `/home/<stack_name>`, and the LVM layout is declared once in the global `lvm` block of `config.json`: every stack resides on the home volume it describes. Neither `stack_dir` nor `lvm` is accepted in a profile or a stack declaration.
 
 Set strict ownership and permissions:
 

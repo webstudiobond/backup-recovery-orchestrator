@@ -5,13 +5,13 @@ import (
 	"testing"
 )
 
+type pathInput struct {
+	name string
+	path string
+}
+
 func TestValidateAbsPathAndDir(t *testing.T) {
 	t.Parallel()
-
-	type pathInput struct {
-		name string
-		path string
-	}
 
 	validPaths := []pathInput{
 		{name: "valid clean directory path", path: "/home/app-alpha"},
@@ -73,6 +73,72 @@ func TestValidateAbsPathAndDir(t *testing.T) {
 				t.Parallel()
 				assertErrMatch(t, ValidateAbsPath(tc.path, "test_path"), grp.wantErr)
 				assertErrMatch(t, ValidateAbsDir(tc.path, "test_dir"), grp.wantErr)
+			})
+		}
+	}
+}
+
+func TestValidateRelDir(t *testing.T) {
+	t.Parallel()
+
+	validPaths := []pathInput{
+		{name: "valid relative directory", path: "app-alpha"},
+		{name: "valid nested relative directory", path: "stacks/app-alpha"},
+	}
+	for _, tc := range validPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertErrMatch(t, ValidateRelDir(tc.path, "test_rel_dir"), "")
+		})
+	}
+
+	invalidGroups := []struct {
+		wantErr string
+		inputs  []pathInput
+	}{
+		{
+			wantErr: "must not be empty",
+			inputs: []pathInput{
+				{name: "empty path rejected", path: ""},
+			},
+		},
+		{
+			wantErr: "must be a relative path inside its base directory",
+			inputs: []pathInput{
+				{name: "absolute path rejected", path: "/srv/app-alpha"},
+				{name: "parent directory rejected", path: ".."},
+				{name: "escaping path rejected", path: "../app-alpha"},
+			},
+		},
+		{
+			wantErr: "must name a subdirectory of its base directory",
+			inputs: []pathInput{
+				{name: "current directory rejected", path: "."},
+			},
+		},
+		{
+			wantErr: "must be a clean canonical path",
+			inputs: []pathInput{
+				{name: "dot component rejected", path: "./app-alpha"},
+				{name: "internal dotdot component rejected", path: "stacks/../app-alpha"},
+				{name: "trailing separator rejected", path: "app-alpha/"},
+				{name: "duplicate separators rejected", path: "stacks//app-alpha"},
+			},
+		},
+		{
+			wantErr: "contains control character",
+			inputs: []pathInput{
+				{name: "NUL control char rejected", path: "app\x00alpha"},
+				{name: "newline control char rejected", path: "app\nalpha"},
+			},
+		},
+	}
+
+	for _, grp := range invalidGroups {
+		for _, tc := range grp.inputs {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				assertErrMatch(t, ValidateRelDir(tc.path, "test_rel_dir"), grp.wantErr)
 			})
 		}
 	}

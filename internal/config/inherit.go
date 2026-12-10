@@ -32,9 +32,7 @@ func resolveStack(global *GlobalConfig, profiles map[string]StackLayer, stack *S
 		applyLayer(&out, &chain[i])
 	}
 
-	if out.StackDir == "" {
-		out.StackDir = filepath.Join(DefaultHomeBaseDir, out.Name)
-	}
+	out.StackDir = filepath.Join(DefaultHomeBaseDir, out.Name)
 	out.ComposeFile = filepath.Join(out.StackDir, DefaultComposeName)
 	for i := range out.Databases {
 		if out.Databases[i].ID == "" && out.Databases[i].Service != "" {
@@ -84,9 +82,6 @@ func applyBasicLayer(out *StackConfig, layer *StackLayer) {
 	if layer.User != nil {
 		out.User = *layer.User
 	}
-	if layer.StackDir != "" {
-		out.StackDir = layer.StackDir
-	}
 	if layer.ZstdLevel != nil {
 		out.ZstdLevel = *layer.ZstdLevel
 	}
@@ -95,9 +90,6 @@ func applyBasicLayer(out *StackConfig, layer *StackLayer) {
 	}
 	if layer.Retention != nil {
 		applyRetentionOverride(&out.Retention, layer.Retention)
-	}
-	if layer.LVM != nil {
-		applyLVMOverride(&out.LVM, layer.LVM)
 	}
 	if layer.Destinations != nil {
 		out.Destinations = slices.Clone(layer.Destinations)
@@ -160,24 +152,6 @@ func applyRetentionOverride(dst *RetentionConfig, src *RetentionOverride) {
 			dst.RemoteOverrides = make(map[string]int, len(src.RemoteOverrides))
 		}
 		maps.Copy(dst.RemoteOverrides, src.RemoteOverrides)
-	}
-}
-
-func applyLVMOverride(dst *LVMConfig, src *LVMOverride) {
-	if src.VGName != "" {
-		dst.VGName = src.VGName
-	}
-	if src.LVName != "" {
-		dst.LVName = src.LVName
-	}
-	if src.SnapshotName != "" {
-		dst.SnapshotName = src.SnapshotName
-	}
-	if src.SnapshotSize != "" {
-		dst.SnapshotSize = src.SnapshotSize
-	}
-	if src.MountPoint != "" {
-		dst.MountPoint = src.MountPoint
 	}
 }
 

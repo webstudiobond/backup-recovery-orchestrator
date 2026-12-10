@@ -797,6 +797,36 @@ func TestBackupPrunesAllStalePartsUpFront(t *testing.T) {
 	}
 }
 
+func TestBackupLocatesStackInsideSnapshotByStackName(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-snap-source"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+
+	bundle.Stacks[0].StackDir = filepath.Join(root, "home", "legacy-location")
+
+	runner := &fakeOrchRunner{snapMount: bundle.Global.LVM.MountPoint, stackName: stackName}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+
+	if err := orch.Backup(ctx, mustValidateBundle(t, &bundle), &BackupOptions{Out: io.Discard, NoSync: true}); err != nil {
+		t.Fatalf("Backup failed: %v", err)
+	}
+
+	wantSource := filepath.Join(bundle.Global.LVM.MountPoint, stackName)
+	sourceCalls := 0
+	for _, call := range runner.calls {
+		if call.name == cmdexec.BinTar && slices.Contains(call.args, wantSource) {
+			sourceCalls++
+		}
+	}
+	if sourceCalls != 1 {
+		t.Fatalf("expected exactly one tar call reading %q from the snapshot, got %d in %+v", wantSource, sourceCalls, runner.calls)
+	}
+}
+
 func TestBackupPruneWarnDoesNotBlockHealthyStack(t *testing.T) {
 	t.Parallel()
 

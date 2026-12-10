@@ -91,6 +91,20 @@ func (f *fakeArchiveRunner) Output(_ context.Context, _ *cmdexec.Spec) ([]byte, 
 	return nil, nil
 }
 
+func recordedArgAfter(call recordedTarCall, flag string) (string, bool) {
+	for i, arg := range call.args {
+		if arg == flag && i+1 < len(call.args) {
+			return call.args[i+1], true
+		}
+	}
+	return "", false
+}
+
+func recordedArgEquals(call recordedTarCall, flag, want string) bool {
+	arg, ok := recordedArgAfter(call, flag)
+	return ok && arg == want
+}
+
 func prepareReverseProxyFixtures(t *testing.T, root string) (config.StackConfig, config.StackReverseProxyConfig) {
 	t.Helper()
 
