@@ -3,6 +3,8 @@ package cmdexec
 import (
 	"bytes"
 	"context"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -50,6 +52,50 @@ func TestOSRunnerRunAndOutput(t *testing.T) {
 				t.Fatalf("expected tar version output, got %q", outStr)
 			}
 		})
+	}
+}
+
+func TestBuildCommandPassesDirectoryDescriptor(t *testing.T) {
+	t.Parallel()
+
+	stackDir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := stackDir.Close(); closeErr != nil {
+			t.Errorf("close directory: %v", closeErr)
+		}
+	})
+
+	cmd, err := buildCommand(context.Background(), &Spec{
+		Name:   BinTar,
+		Args:   []string{"-C", ChildDirPath, "."},
+		DirFD:  stackDir,
+		Stdout: &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("build command: %v", err)
+	}
+	if len(cmd.ExtraFiles) != 1 || cmd.ExtraFiles[0] != stackDir {
+		t.Fatalf("expected the directory descriptor to be inherited by the child, got %+v", cmd.ExtraFiles)
+	}
+	if !slices.Equal(cmd.Args, []string{BinTar, "-C", ChildDirPath, "."}) {
+		t.Fatalf("expected tar to read the child path, got %q", cmd.Args)
+	}
+	if cmd.ExtraFiles[0].Fd() != stackDir.Fd() {
+		t.Fatal("expected the child to receive the very descriptor that was verified")
+	}
+	if ChildDirPath != "/proc/self/fd/3" {
+		t.Fatalf("expected the descriptor to follow the standard streams, got %q", ChildDirPath)
+	}
+
+	plain, err := buildCommand(context.Background(), &Spec{Name: BinTar})
+	if err != nil {
+		t.Fatalf("build command without descriptor: %v", err)
+	}
+	if len(plain.ExtraFiles) != 0 {
+		t.Fatalf("expected no inherited descriptor without DirFD, got %+v", plain.ExtraFiles)
 	}
 }
 

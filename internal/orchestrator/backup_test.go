@@ -507,6 +507,94 @@ func (r *hostWarnArchiveRunner) Output(ctx context.Context, spec *cmdexec.Spec) 
 	return r.fallback.Output(ctx, spec)
 }
 
+func TestBackupVerifiesSnapshotOrigin(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-origin"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	runner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: stackName,
+	}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+	stack := bundle.Stacks[0]
+	filesOut := filepath.Join(root, "origin-files.tar.zst")
+
+	var gotLive, gotSnapshot string
+	orch.LVM.VerifyOriginFn = func(liveDir, snapshotDir string) error {
+		gotLive, gotSnapshot = liveDir, snapshotDir
+		return nil
+	}
+	uncompressed, err := orch.snapshotAndArchiveFiles(ctx, io.Discard, &stack, int64(1<<30), filesOut)
+	if err != nil {
+		t.Fatalf("snapshotAndArchiveFiles with a matching origin: %v", err)
+	}
+	if uncompressed <= 0 {
+		t.Fatalf("expected a non-empty archive, got %d uncompressed bytes", uncompressed)
+	}
+	wantSnapshot := filepath.Join(bundle.Global.LVM.MountPoint, stackName)
+	if gotLive != stack.StackDir || gotSnapshot != wantSnapshot {
+		t.Fatalf("expected live %q and snapshot %q, got %q and %q", stack.StackDir, wantSnapshot, gotLive, gotSnapshot)
+	}
+
+	assertSnapshotCleanedUp(t, runner.calls)
+
+	orch.LVM.VerifyOriginFn = mockDifferingOrigin
+	callsBefore := len(runner.calls)
+	if _, err := orch.snapshotAndArchiveFiles(ctx, io.Discard, &stack, int64(1<<30), filesOut); err == nil || !strings.Contains(err.Error(), "verify snapshot origin") {
+		t.Fatalf("expected a differing origin to stop the backup, got %v", err)
+	}
+	assertSnapshotCleanedUp(t, runner.calls[callsBefore:])
+}
+
+func TestBackupRunsPostSnapshotHooksBeforeOriginCheck(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	stackName := "app-hook-order"
+	bundle := buildTestBundle(t, root, stackName)
+	pPath, gPath := writeFakeAccounts(t, root, stackName)
+	runner := &fakeOrchRunner{
+		snapMount: bundle.Global.LVM.MountPoint,
+		stackName: stackName,
+	}
+	orch := newTestOrchestrator(runner, pPath, gPath, nil)
+	stack := bundle.Stacks[0]
+	checkpoint := filepath.Join(stack.StackDir, "backup_checkpoint")
+	stack.Hooks.PostSnapshot = []config.HookStep{{Action: "remove_path", Path: checkpoint}}
+	filesOut := filepath.Join(root, "hook-order-files.tar.zst")
+
+	t.Run("matching origin", func(t *testing.T) {
+		if err := os.MkdirAll(checkpoint, 0o750); err != nil {
+			t.Fatalf("mkdir checkpoint: %v", err)
+		}
+		orch.LVM.VerifyOriginFn = func(_, _ string) error {
+			assertPathAbsent(t, checkpoint)
+			return nil
+		}
+		if _, err := orch.snapshotAndArchiveFiles(ctx, io.Discard, &stack, int64(1<<30), filesOut); err != nil {
+			t.Fatalf("snapshotAndArchiveFiles with a matching origin: %v", err)
+		}
+	})
+
+	t.Run("differing origin", func(t *testing.T) {
+		if err := os.MkdirAll(checkpoint, 0o750); err != nil {
+			t.Fatalf("mkdir checkpoint: %v", err)
+		}
+		orch.LVM.VerifyOriginFn = mockDifferingOrigin
+		callsBefore := len(runner.calls)
+		if _, err := orch.snapshotAndArchiveFiles(ctx, io.Discard, &stack, int64(1<<30), filesOut); err == nil || !strings.Contains(err.Error(), "verify snapshot origin") {
+			t.Fatalf("expected a differing origin to stop the backup, got %v", err)
+		}
+		assertPathAbsent(t, checkpoint)
+		assertSnapshotCleanedUp(t, runner.calls[callsBefore:])
+	})
+}
+
 func TestDumpAllDatabasesAndSnapshotDetails(t *testing.T) {
 	t.Parallel()
 
@@ -816,14 +904,18 @@ func TestBackupLocatesStackInsideSnapshotByStackName(t *testing.T) {
 	}
 
 	wantSource := filepath.Join(bundle.Global.LVM.MountPoint, stackName)
+	wantInfo, err := os.Stat(wantSource)
+	if err != nil {
+		t.Fatalf("stat snapshot stack directory: %v", err)
+	}
 	sourceCalls := 0
 	for _, call := range runner.calls {
-		if call.name == cmdexec.BinTar && slices.Contains(call.args, wantSource) {
+		if call.name == cmdexec.BinTar && slices.Contains(call.args, cmdexec.ChildDirPath) && call.dirInfo != nil && os.SameFile(call.dirInfo, wantInfo) {
 			sourceCalls++
 		}
 	}
 	if sourceCalls != 1 {
-		t.Fatalf("expected exactly one tar call reading %q from the snapshot, got %d in %+v", wantSource, sourceCalls, runner.calls)
+		t.Fatalf("expected exactly one tar call reading %q from the snapshot by descriptor, got %d in %+v", wantSource, sourceCalls, runner.calls)
 	}
 }
 

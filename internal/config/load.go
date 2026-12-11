@@ -91,6 +91,9 @@ func loadGlobalConfig(path string) (GlobalConfig, error) {
 	if err := decodeStrictJSONFile(path, &raw); err != nil {
 		return GlobalConfig{}, fmt.Errorf("load global config %q: %w", path, err)
 	}
+	if err := validateSnapshotMountPoint(raw.LVM.MountPoint); err != nil {
+		return GlobalConfig{}, fmt.Errorf("load global config %q: %w", path, err)
+	}
 
 	backupRoot := strings.TrimSpace(raw.BackupRoot)
 	if backupRoot == "" {

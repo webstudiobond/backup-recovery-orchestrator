@@ -12,11 +12,17 @@ import (
 	"strings"
 )
 
-// Spec describes an external command invocation and its optional working directory, environment overrides, and I/O streams.
+// ChildDirPath is the path through which a child process reaches the directory descriptor of Spec.DirFD, so the
+// child reads the directory that was verified instead of resolving a path again.
+const ChildDirPath = "/proc/self/fd/3"
+
+// Spec describes an external command invocation and its optional working directory, environment overrides, I/O
+// streams, and one directory descriptor inherited by the child process.
 type Spec struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	DirFD  *os.File
 	Name   string
 	Dir    string
 	Args   []string
@@ -113,6 +119,9 @@ func buildCommand(ctx context.Context, spec *Spec) (*exec.Cmd, error) {
 	cmd.Stdout = spec.Stdout
 	if len(spec.Env) > 0 {
 		cmd.Env = append(os.Environ(), spec.Env...)
+	}
+	if spec.DirFD != nil {
+		cmd.ExtraFiles = []*os.File{spec.DirFD}
 	}
 	return cmd, nil
 }

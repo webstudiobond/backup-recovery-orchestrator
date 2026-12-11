@@ -418,7 +418,7 @@ func TestLoadBundleWithProfilesError(t *testing.T) {
 			"lv_name": "lv",
 			"snapshot_name": "snap",
 			"snapshot_size": "5G",
-			"mount_point": "/mnt"
+			"mount_point": "/mnt/snap"
 		}
 	}`)
 

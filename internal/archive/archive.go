@@ -3,6 +3,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,7 +47,9 @@ func (e *Engine) ArchiveStackFiles(
 
 // ArchiveStackFilesWithLimits creates a sanitized zstd-compressed tar archive of stackRelDir from inside the LVM
 // snapshot mount under the provided uncompressed byte ceiling. The stack directory is addressed relative to the mount,
-// because the snapshot mirrors the home volume root and never the host directory tree itself.
+// because the snapshot mirrors the home volume root and never the host directory tree itself. It is opened once without
+// following symlinks and handed to tar as a descriptor, so tar and the sanitizer read the same directory and never
+// resolve a path again.
 func (e *Engine) ArchiveStackFilesWithLimits(
 	ctx context.Context,
 	snapshotMount string,
@@ -64,10 +67,30 @@ func (e *Engine) ArchiveStackFilesWithLimits(
 	}
 
 	snapSourceDir := filepath.Join(filepath.Clean(snapshotMount), stackRelDir)
-	info, statErr := os.Stat(snapSourceDir)
-	if statErr != nil || !info.IsDir() {
-		return StackArchiveResult{}, fmt.Errorf("snapshot source directory %q not found: %w", snapSourceDir, statErr)
+	stackDir, openErr := openStackDir(snapSourceDir)
+	if openErr != nil {
+		return StackArchiveResult{}, fmt.Errorf("open snapshot source directory: %w", openErr)
 	}
+
+	res, runErr := e.archiveOpenStackDir(ctx, stackDir, snapSourceDir, filesCfg, zstdLevel, outPath, maxBytes)
+	if closeErr := stackDir.Close(); closeErr != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("close snapshot source directory %q: %w", snapSourceDir, closeErr))
+	}
+	if runErr != nil {
+		return StackArchiveResult{}, fmt.Errorf("archive stack files from %q: %w", snapSourceDir, runErr)
+	}
+	return res, nil
+}
+
+func (e *Engine) archiveOpenStackDir(
+	ctx context.Context,
+	stackDir *os.File,
+	snapSourceDir string,
+	filesCfg *config.FilesConfig,
+	zstdLevel int,
+	outPath string,
+	maxBytes int64,
+) (StackArchiveResult, error) {
 	if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o700); mkErr != nil {
 		return StackArchiveResult{}, fmt.Errorf("create archive staging directory: %w", mkErr)
 	}
@@ -87,13 +110,9 @@ func (e *Engine) ArchiveStackFilesWithLimits(
 		}
 		args = append(args, "--exclude="+pat)
 	}
-	args = append(args, "-C", snapSourceDir, "--", ".")
+	args = append(args, "-C", cmdexec.ChildDirPath, "--", ".")
 
-	res, runErr := e.streamSanitizedStackTarToZstdFile(ctx, snapSourceDir, args, zstdLevel, outPath, maxBytes)
-	if runErr != nil {
-		return StackArchiveResult{}, fmt.Errorf("archive stack files from %q: %w", snapSourceDir, runErr)
-	}
-	return res, nil
+	return e.streamSanitizedStackTarToZstdFile(ctx, snapSourceDir, stackDir, args, zstdLevel, outPath, maxBytes)
 }
 
 // ArchiveHostFiles captures configured host paths outside stack_dir into outPath relative to root.

@@ -114,7 +114,7 @@ func (e *Engine) archiveHostPaths(
 	args = append(args, "-cpf", "-", "--numeric-owner", "-C", string(filepath.Separator), "--")
 	args = append(args, existingRel...)
 
-	res, runErr := e.streamFilteredTarToZstdFile(ctx, args, zstdLevel, outPath, maxBytes, func(sCtx context.Context, r io.Reader, w io.Writer) ([]string, error) {
+	res, runErr := e.streamFilteredTarToZstdFile(ctx, args, nil, zstdLevel, outPath, maxBytes, func(sCtx context.Context, r io.Reader, w io.Writer) ([]string, error) {
 		return sanitizeHostTarStream(sCtx, hostSanitizeBaseDir, r, w, selfBackup)
 	})
 	if runErr != nil {

@@ -6,12 +6,34 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/webstudiobond/backup-recovery-orchestrator/internal/cmdexec"
 	"github.com/webstudiobond/backup-recovery-orchestrator/internal/config"
 )
+
+func TestNewManagerWiresHostDefaults(t *testing.T) {
+	t.Parallel()
+
+	liveDir := t.TempDir()
+	mgr := NewManager(nil)
+
+	if _, ok := mgr.Runner.(cmdexec.OSRunner); !ok {
+		t.Fatalf("expected OSRunner, got %T", mgr.Runner)
+	}
+	if resolved, err := mgr.ResolvePathFn("/"); err != nil || resolved != "/" {
+		t.Fatalf("expected the real path resolver, got %q and %v", resolved, err)
+	}
+	if info, err := mgr.MountPointStatFn(liveDir); err != nil || !info.IsDir() {
+		t.Fatalf("expected the real stat function, got %v and %v", info, err)
+	}
+	if err := mgr.VerifyOriginFn(liveDir, liveDir); err != nil {
+		t.Fatalf("expected the real origin check to accept one directory, got %v", err)
+	}
+}
 
 func TestCheckFreeSpace(t *testing.T) {
 	t.Parallel()
@@ -106,25 +128,16 @@ func TestCreateAndCleanupSnapshot(t *testing.T) {
 	t.Run("create when no prior snapshot exists", func(t *testing.T) {
 		t.Parallel()
 
-		runner := &fakeLVMRunner{
-			failCommands: map[string]error{
-				"mountpoint": errors.New("not mounted"),
-				"lvs":        errors.New("not present"),
-			},
-		}
-		mgr := NewManager(runner)
+		runner := newFreshSnapshotRunner()
+		mgr := newMockedManager(runner)
 		if err := mgr.CreateSnapshot(ctx, &cfg); err != nil {
 			t.Fatalf("CreateSnapshot error: %v", err)
 		}
 
-		wantNames := []string{"mountpoint", "lvs", "lvcreate", "mount"}
-		if len(runner.calls) != len(wantNames) {
-			t.Fatalf("expected %d calls, got %d (%+v)", len(wantNames), len(runner.calls), runner.calls)
-		}
-		for i, want := range wantNames {
-			if runner.calls[i].name != want {
-				t.Fatalf("call[%d] expected %q, got %q", i, want, runner.calls[i].name)
-			}
+		assertLVMScript(t, runner.calls, snapshotScript())
+		wantMountArgs := []string{"-o", "ro,nodev,nosuid,noexec", "/dev/ubuntu-vg/home_snap", mountDir}
+		if got := runner.calls[len(runner.calls)-1].args; !slices.Equal(got, wantMountArgs) {
+			t.Fatalf("expected the snapshot to be mounted with %q, got %q", wantMountArgs, got)
 		}
 	})
 
@@ -136,7 +149,7 @@ func TestCreateAndCleanupSnapshot(t *testing.T) {
 				"mount": errors.New("mount error"),
 			},
 		}
-		mgr := NewManager(runner)
+		mgr := newMockedManager(runner)
 		err := mgr.CreateSnapshot(ctx, &cfg)
 		if err == nil || !strings.Contains(err.Error(), "mount error") {
 			t.Fatalf("expected mount error, got %v", err)
@@ -155,7 +168,7 @@ func TestCreateAndCleanupSnapshot(t *testing.T) {
 		cancel()
 
 		runner := &fakeLVMRunner{}
-		mgr := NewManager(runner)
+		mgr := newMockedManager(runner)
 		if err := mgr.CleanupSnapshot(canceledCtx, &cfg); err != nil {
 			t.Fatalf("expected CleanupSnapshot to proceed despite canceled parent ctx, got %v", err)
 		}
@@ -320,7 +333,7 @@ func TestCreateSnapshotErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			mgr := NewManager(tc.runner)
+			mgr := newMockedManager(tc.runner)
 			err := mgr.CreateSnapshot(tc.ctx, tc.cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 				t.Fatalf("expected error containing %q, got %v", tc.errContains, err)
@@ -375,7 +388,7 @@ func TestCleanupSnapshotErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			mgr := NewManager(tc.runner)
+			mgr := newMockedManager(tc.runner)
 			err := mgr.CleanupSnapshot(context.Background(), tc.cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
 				t.Fatalf("expected error containing %q, got %v", tc.errContains, err)

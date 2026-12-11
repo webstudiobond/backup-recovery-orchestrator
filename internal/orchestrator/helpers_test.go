@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,8 +32,9 @@ import (
 )
 
 type orchCall struct {
-	name string
-	args []string
+	name    string
+	dirInfo fs.FileInfo
+	args    []string
 }
 
 type fakeOrchRunner struct {
@@ -55,8 +57,17 @@ func (f *fakeOrchRunner) Run(_ context.Context, spec *cmdexec.Spec) error {
 		stdinData = data
 	}
 
+	var dirInfo fs.FileInfo
+	if spec.DirFD != nil {
+		info, err := spec.DirFD.Stat()
+		if err != nil {
+			return err
+		}
+		dirInfo = info
+	}
+
 	f.mu.Lock()
-	f.calls = append(f.calls, orchCall{name: spec.Name, args: slices.Clone(spec.Args)})
+	f.calls = append(f.calls, orchCall{name: spec.Name, args: slices.Clone(spec.Args), dirInfo: dirInfo})
 	failMatch := f.failMatch
 	snapMount := f.snapMount
 	stackName := f.stackName
@@ -143,8 +154,11 @@ func newTestOrchestrator(runner *fakeOrchRunner, pPath, gPath string, statFSType
 		PollInterval: time.Millisecond,
 	}
 	lvmMgr := &lvm.Manager{
-		Runner:       runner,
-		AvailBytesFn: func(_ string) (uint64, error) { return 100 << 30, nil },
+		Runner:           runner,
+		AvailBytesFn:     func(_ string) (uint64, error) { return 100 << 30, nil },
+		ResolvePathFn:    mockResolvedSamePath,
+		MountPointStatFn: mockTrustedChainStat,
+		VerifyOriginFn:   mockMatchingOrigin,
 	}
 	dacApplier := &dac.Applier{
 		Lchown:      func(_ string, _, _ int) error { return nil },
@@ -394,6 +408,58 @@ func closeOrchRoot(t *testing.T, r *os.Root) {
 
 func mockDifferentSameFile(_, _ fs.FileInfo) bool {
 	return false
+}
+
+type fakeMountPointInfo struct {
+	sys  any
+	mode fs.FileMode
+}
+
+func (f fakeMountPointInfo) Name() string       { return "chain" }
+func (f fakeMountPointInfo) Size() int64        { return 0 }
+func (f fakeMountPointInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeMountPointInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeMountPointInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeMountPointInfo) Sys() any           { return f.sys }
+
+func mockResolvedSamePath(path string) (string, error) {
+	return path, nil
+}
+
+func mockTrustedChainStat(_ string) (fs.FileInfo, error) {
+	return fakeMountPointInfo{mode: fs.ModeDir | 0o755, sys: &syscall.Stat_t{Dev: 1}}, nil
+}
+
+func mockMatchingOrigin(_, _ string) error {
+	return nil
+}
+
+func mockDifferingOrigin(_, _ string) error {
+	return errors.New("simulated origin mismatch")
+}
+
+func assertSnapshotCleanedUp(t *testing.T, calls []orchCall) {
+	t.Helper()
+
+	steps := []string{cmdexec.BinLVCreate, cmdexec.BinUmount, cmdexec.BinLVRemove}
+	next := 0
+	for _, call := range calls {
+		if call.name == steps[next] {
+			next++
+			if next == len(steps) {
+				return
+			}
+		}
+	}
+	t.Fatalf("expected %s in order, got %+v", strings.Join(steps, ", "), calls)
+}
+
+func assertPathAbsent(t *testing.T, path string) {
+	t.Helper()
+
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %q to be removed, got %v", path, err)
+	}
 }
 
 func mockFailingRootClose(_ *os.Root) error {

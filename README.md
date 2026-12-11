@@ -107,6 +107,8 @@ Reference templates in `/usr/share/doc/bro/examples/` (or repository `examples/`
 
 `/etc/bro/config.json` is the primary orchestrator configuration file. It defines host-wide operational parameters, including the backup storage root, LVM volume and snapshot settings, the active `reverse_proxy_stack` reference, retention policies, and replication destinations.
 
+`lvm.mount_point` names the directory where `bro` mounts the temporary snapshot. It must be a directory strictly inside `/mnt`, written as a clean canonical path without leading or trailing whitespace, and it must not equal, contain, or lie inside the `mount_point` or `backup_dir` of a destination. A rejected value makes every command that reads the configuration fail. At backup time `bro` refuses a mount point whose path contains a symlink. `/mnt` and every directory on the way to the mount point must be owned by `root`, must not be writable by group or others, and must not be a mount point of another filesystem. Other directories under `/mnt`, including the mount points of other users, are not affected. POSIX ACLs are not checked, and bind mounts of the same filesystem are not detected.
+
 Copy the template from examples and customize it for your host:
 
 ```bash

@@ -43,13 +43,16 @@ func TestStreamSanitizedStackTarToZstdFileErrors(t *testing.T) {
 	if err := os.MkdirAll(snapDir, 0o750); err != nil {
 		t.Fatalf("mkdir snapDir: %v", err)
 	}
+	stackDir := openTestDirectory(t, snapDir)
 	outPath := filepath.Join(tmp, "sanitized.tar.zst")
 
 	origOpenRoot := openRoot
+	origOpenStackDir := openStackDir
 	origPipe := archivePipe
 	origCreate := archiveCreateFile
 	t.Cleanup(func() {
 		openRoot = origOpenRoot
+		openStackDir = origOpenStackDir
 		archivePipe = origPipe
 		archiveCreateFile = origCreate
 	})
@@ -69,6 +72,18 @@ func TestStreamSanitizedStackTarToZstdFileErrors(t *testing.T) {
 			},
 			runner:  &fakeArchiveRunner{},
 			wantErr: "open snapshot root",
+		},
+		{
+			name:    "sanitizer_root_differs_from_tar_directory",
+			setup:   func() { openRoot = mockParentOpenRoot },
+			runner:  &fakeArchiveRunner{},
+			wantErr: "differs from the directory passed to tar",
+		},
+		{
+			name:    "sanitizer_root_cannot_be_statted",
+			setup:   func() { openRoot = mockClosedOpenRoot },
+			runner:  &fakeArchiveRunner{},
+			wantErr: "stat sanitizer root",
 		},
 		{
 			name: "first_pipe_failure",
@@ -130,13 +145,14 @@ func TestStreamSanitizedStackTarToZstdFileErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			openRoot = origOpenRoot
+			openStackDir = origOpenStackDir
 			archivePipe = origPipe
 			archiveCreateFile = origCreate
 			if tc.setup != nil {
 				tc.setup()
 			}
 			engine := NewEngine(tc.runner)
-			_, err := engine.streamSanitizedStackTarToZstdFile(context.Background(), snapDir, []string{"-cpf", "-", "."}, 3, outPath, 1<<20)
+			_, err := engine.streamSanitizedStackTarToZstdFile(context.Background(), snapDir, stackDir, []string{"-cpf", "-", "."}, 3, outPath, 1<<20)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}

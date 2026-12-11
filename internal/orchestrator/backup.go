@@ -279,6 +279,10 @@ func (o *Orchestrator) snapshotAndArchiveFiles(
 		return 0, fmt.Errorf("run post_snapshot hooks: %w", hookErr)
 	}
 
+	if originErr := o.LVM.VerifySnapshotOrigin(ctx, &stack.LVM, stack.StackDir, stack.Name); originErr != nil {
+		return 0, fmt.Errorf("verify snapshot origin: %w", originErr)
+	}
+
 	res, archErr := o.Archive.ArchiveStackFilesWithLimits(ctx, stack.LVM.MountPoint, stack.Name, &stack.Files, stack.ZstdLevel, filesOut, maxUncompressedBytes)
 	if archErr != nil {
 		return 0, fmt.Errorf("archive snapshot files: %w", archErr)

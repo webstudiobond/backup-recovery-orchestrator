@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -26,6 +27,7 @@ type fakeArchiveRunner struct {
 	runErr     error
 	zstdErr    error
 	calls      []recordedTarCall
+	dirInfo    fs.FileInfo
 	tarPayload []byte
 	mu         sync.Mutex
 	skipWrite  bool
@@ -39,6 +41,14 @@ func (f *fakeArchiveRunner) Run(_ context.Context, spec *cmdexec.Spec) error {
 		args: slices.Clone(spec.Args),
 		env:  slices.Clone(spec.Env),
 	})
+	if spec.DirFD != nil {
+		info, err := spec.DirFD.Stat()
+		if err != nil {
+			f.mu.Unlock()
+			return err
+		}
+		f.dirInfo = info
+	}
 	f.mu.Unlock()
 
 	if spec.Name == "tar" {
@@ -87,6 +97,12 @@ func (f *fakeArchiveRunner) runZstd(spec *cmdexec.Spec) error {
 	return nil
 }
 
+func (f *fakeArchiveRunner) directoryInfo() fs.FileInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dirInfo
+}
+
 func (f *fakeArchiveRunner) Output(_ context.Context, _ *cmdexec.Spec) ([]byte, error) {
 	return nil, nil
 }
@@ -103,6 +119,94 @@ func recordedArgAfter(call recordedTarCall, flag string) (string, bool) {
 func recordedArgEquals(call recordedTarCall, flag, want string) bool {
 	arg, ok := recordedArgAfter(call, flag)
 	return ok && arg == want
+}
+
+func mockParentOpenRoot(name string) (*os.Root, error) {
+	return os.OpenRoot(filepath.Dir(name))
+}
+
+func mockFailingOpenStackDir(_ string) (*os.File, error) {
+	return nil, errors.New("simulated stack directory open failure")
+}
+
+func mockClosedOpenStackDir(path string) (*os.File, error) {
+	file, err := defaultOpenStackDir(path)
+	if err != nil {
+		return nil, err
+	}
+	if closeErr := file.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	return file, nil
+}
+
+func mockClosedOpenRoot(name string) (*os.Root, error) {
+	root, err := os.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	if closeErr := root.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	return root, nil
+}
+
+var recordedStackDir *os.File
+
+func recordingOpenStackDir(path string) (*os.File, error) {
+	file, err := defaultOpenStackDir(path)
+	recordedStackDir = file
+	return file, err
+}
+
+func openTestDirectory(t *testing.T, path string) *os.File {
+	t.Helper()
+
+	file, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		t.Fatalf("open directory %q: %v", path, err)
+	}
+	t.Cleanup(func() {
+		if err := file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("close directory %q: %v", path, err)
+		}
+	})
+	return file
+}
+
+func openTestRoot(t *testing.T, path string) *os.Root {
+	t.Helper()
+
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatalf("open root %q: %v", path, err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("close root %q: %v", path, err)
+		}
+	})
+	return root
+}
+
+func assertTarReadsStackDirectory(t *testing.T, runner *fakeArchiveRunner, stackSource string) {
+	t.Helper()
+
+	call, ran := findRecordedCall(runner.calls, cmdexec.BinTar)
+	dirInfo := runner.directoryInfo()
+	if !ran || !recordedArgEquals(call, "-C", cmdexec.ChildDirPath) {
+		t.Fatalf("expected tar to read the stack directory by descriptor, got %+v", runner.calls)
+	}
+	if slices.Contains(call.args, stackSource) || dirInfo == nil {
+		t.Fatalf("expected tar to receive the descriptor instead of the path %q, got %+v", stackSource, call.args)
+	}
+	wantDir, err := os.Stat(stackSource)
+	if err != nil {
+		t.Fatalf("stat stack source: %v", err)
+	}
+	if !os.SameFile(dirInfo, wantDir) {
+		t.Fatal("expected tar to receive the stack directory inside the snapshot mount")
+	}
 }
 
 func prepareReverseProxyFixtures(t *testing.T, root string) (config.StackConfig, config.StackReverseProxyConfig) {

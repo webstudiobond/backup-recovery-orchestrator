@@ -1,6 +1,7 @@
 package validator
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -71,6 +72,47 @@ func TestValidateGlobalConfig(t *testing.T) {
 			name:    "delegated reverse_proxy_stack error",
 			modify:  func(c *config.GlobalConfig) { c.ReverseProxyStack = "-bad" },
 			wantErr: "validate reverse_proxy_stack",
+		},
+		{
+			name: "snapshot mount point equal to destination mount point",
+			modify: func(c *config.GlobalConfig) {
+				c.Destinations = []config.DestinationConfig{{Name: "equal_target", Type: config.DestTypeFUSE, MountPoint: c.LVM.MountPoint, BackupDir: filepath.Join(c.LVM.MountPoint, "backups")}}
+			},
+			wantErr: `overlaps destination "equal_target" mount_point "/mnt/snap_point"`,
+		},
+		{
+			name: "snapshot mount point inside destination mount point",
+			modify: func(c *config.GlobalConfig) {
+				c.Destinations = []config.DestinationConfig{{Name: "outer_target", Type: config.DestTypeMount, MountPoint: filepath.Dir(c.LVM.MountPoint), BackupDir: "/mnt/backups"}}
+			},
+			wantErr: `overlaps destination "outer_target" mount_point "/mnt"`,
+		},
+		{
+			name: "snapshot mount point contains destination mount point",
+			modify: func(c *config.GlobalConfig) {
+				usb := filepath.Join(c.LVM.MountPoint, "usb")
+				c.Destinations = []config.DestinationConfig{{Name: "inner_target", Type: config.DestTypeMount, MountPoint: usb, BackupDir: filepath.Join(usb, "backups")}}
+			},
+			wantErr: `overlaps destination "inner_target" mount_point "/mnt/snap_point/usb"`,
+		},
+		{
+			name: "snapshot mount point equal to dir destination backup dir",
+			modify: func(c *config.GlobalConfig) {
+				c.Destinations = []config.DestinationConfig{{Name: "dir_target", Type: config.DestTypeDir, BackupDir: c.LVM.MountPoint}}
+			},
+			wantErr: `overlaps destination "dir_target" backup_dir "/mnt/snap_point"`,
+		},
+		{
+			name: "sibling destination mount point accepted",
+			modify: func(c *config.GlobalConfig) {
+				c.Destinations = []config.DestinationConfig{{Name: "sibling_target", Type: config.DestTypeFUSE, MountPoint: "/mnt/snap_sibling", BackupDir: "/mnt/snap_sibling/backups"}}
+			},
+		},
+		{
+			name: "rclone destination without local paths accepted",
+			modify: func(c *config.GlobalConfig) {
+				c.Destinations = []config.DestinationConfig{{Name: "remote_target", Type: config.DestTypeRclone, Remote: "s3crypt:bucket/bro"}}
+			},
 		},
 		{
 			name:   "valid restore_work_dir and local timezone",

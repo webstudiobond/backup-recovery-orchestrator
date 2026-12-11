@@ -56,6 +56,13 @@ func TestValidateConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "empty mount_point path",
+			modify: func(c *config.LVMConfig) {
+				c.MountPoint = ""
+			},
+			wantErr: true,
+		},
+		{
 			name: "valid complete lvm configuration",
 			modify: func(*config.LVMConfig) {
 			},

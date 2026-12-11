@@ -36,6 +36,9 @@ func validateGlobalConfig(cfg *config.GlobalConfig) (map[string]struct{}, error)
 	if err := storage.ValidateDestinations(cfg.Destinations); err != nil {
 		return nil, fmt.Errorf("validate destinations: %w", err)
 	}
+	if err := validateSnapshotMountPointOverlap(&cfg.LVM, cfg.Destinations); err != nil {
+		return nil, err
+	}
 
 	knownDests := make(map[string]struct{}, len(cfg.Destinations))
 	for i := range cfg.Destinations {
@@ -48,6 +51,26 @@ func validateGlobalConfig(cfg *config.GlobalConfig) (map[string]struct{}, error)
 		return nil, fmt.Errorf("validate reverse_proxy_stack: %w", err)
 	}
 	return knownDests, nil
+}
+
+func validateSnapshotMountPointOverlap(snapshot *config.LVMConfig, destinations []config.DestinationConfig) error {
+	mountPoint := filepath.Clean(snapshot.MountPoint)
+	for i := range destinations {
+		dest := &destinations[i]
+		targets := []struct {
+			label string
+			path  string
+		}{
+			{label: "mount_point", path: dest.MountPoint},
+			{label: "backup_dir", path: dest.BackupDir},
+		}
+		for _, target := range targets {
+			if target.path != "" && pathsOverlap(mountPoint, filepath.Clean(target.path)) {
+				return fmt.Errorf("lvm.mount_point %q overlaps destination %q %s %q", snapshot.MountPoint, dest.Name, target.label, target.path)
+			}
+		}
+	}
+	return nil
 }
 
 func validateTimezone(tz string) error {

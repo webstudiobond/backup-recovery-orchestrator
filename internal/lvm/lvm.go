@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -23,8 +24,11 @@ const (
 
 // Manager orchestrates LVM snapshot creation, teardown, and filesystem free-space validation.
 type Manager struct {
-	Runner       cmdexec.Runner
-	AvailBytesFn func(path string) (uint64, error)
+	Runner           cmdexec.Runner
+	AvailBytesFn     func(path string) (uint64, error)
+	ResolvePathFn    func(path string) (string, error)
+	MountPointStatFn func(path string) (fs.FileInfo, error)
+	VerifyOriginFn   func(liveDir, snapshotDir string) error
 }
 
 func defaultStatfs(path string, stat *syscall.Statfs_t) error {
@@ -72,8 +76,11 @@ func NewManager(runner cmdexec.Runner) *Manager {
 		runner = cmdexec.OSRunner{}
 	}
 	return &Manager{
-		Runner:       runner,
-		AvailBytesFn: defaultAvailBytes,
+		Runner:           runner,
+		AvailBytesFn:     defaultAvailBytes,
+		ResolvePathFn:    filepath.EvalSymlinks,
+		MountPointStatFn: os.Stat,
+		VerifyOriginFn:   defaultVerifyOrigin,
 	}
 }
 
@@ -112,13 +119,17 @@ func (m *Manager) CheckFreeSpaceBytes(ctx context.Context, dir string, requiredB
 	return nil
 }
 
-// CreateSnapshot removes any leftover snapshot, creates a fresh LVM snapshot, and mounts it read-only.
+// CreateSnapshot prepares and verifies the mount point, removes any leftover snapshot, creates a fresh LVM snapshot,
+// and mounts it read-only without device, setuid, and execution rights.
 func (m *Manager) CreateSnapshot(ctx context.Context, cfg *config.LVMConfig) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("context canceled before creating LVM snapshot: %w", err)
 	}
 	if err := validateLVMPaths(cfg); err != nil {
 		return err
+	}
+	if err := m.prepareMountPoint(cfg.MountPoint); err != nil {
+		return fmt.Errorf("prepare snapshot mount point: %w", err)
 	}
 
 	if err := m.CleanupSnapshot(ctx, cfg); err != nil {
@@ -135,14 +146,9 @@ func (m *Manager) CreateSnapshot(ctx context.Context, cfg *config.LVMConfig) err
 		return fmt.Errorf("create LVM snapshot %q: %w", snapDev, err)
 	}
 
-	if err := os.MkdirAll(cfg.MountPoint, 0o750); err != nil {
-		cleanErr := m.CleanupSnapshot(ctx, cfg)
-		return errors.Join(fmt.Errorf("create snapshot mount point %q: %w", cfg.MountPoint, err), cleanErr)
-	}
-
 	if err := m.Runner.Run(ctx, &cmdexec.Spec{
 		Name: cmdexec.BinMount,
-		Args: []string{"-o", "ro", snapDev, cfg.MountPoint},
+		Args: []string{"-o", "ro,nodev,nosuid,noexec", snapDev, cfg.MountPoint},
 	}); err != nil {
 		cleanErr := m.CleanupSnapshot(ctx, cfg)
 		return errors.Join(fmt.Errorf("mount snapshot %q at %q: %w", snapDev, cfg.MountPoint, err), cleanErr)

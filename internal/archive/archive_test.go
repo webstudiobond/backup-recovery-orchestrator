@@ -118,9 +118,7 @@ func TestArchiveStackFiles(t *testing.T) {
 	if !ok || !slices.Contains(tarCall.args, "--") || !slices.Contains(tarCall.args, "--exclude=cache/*") {
 		t.Fatalf("expected tar -- --exclude=cache/* call, got %+v", runner.calls)
 	}
-	if !recordedArgEquals(tarCall, "-C", filepath.Join(snapMount, "site1")) {
-		t.Fatalf("expected tar to read the stack directory inside the snapshot mount, got %+v", tarCall.args)
-	}
+	assertTarReadsStackDirectory(t, runner, filepath.Join(snapMount, "site1"))
 	if slices.Contains(tarCall.args, "--hard-dereference") {
 		t.Fatalf("did not expect --hard-dereference flag in tar call, got %+v", tarCall.args)
 	}
@@ -360,6 +358,140 @@ func TestArchiveStackFilesErrors(t *testing.T) {
 	}
 }
 
+func TestArchiveStackFilesRefusesSymlinkedStackDirectory(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	snapMount := filepath.Join(root, "mnt_snap")
+	liveDir := filepath.Join(root, "live_site")
+	for _, dir := range []string{snapMount, liveDir} {
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatalf("mkdir %q: %v", dir, err)
+		}
+	}
+	if err := os.Symlink(liveDir, filepath.Join(snapMount, "site1")); err != nil {
+		t.Fatalf("symlink stack directory: %v", err)
+	}
+	runner := &fakeArchiveRunner{}
+	engine := NewEngine(runner)
+	outPath := filepath.Join(root, "stage", "site1_files.tar.zst")
+
+	_, err := engine.ArchiveStackFiles(context.Background(), snapMount, "site1", &config.FilesConfig{}, 3, outPath)
+
+	if err == nil || !strings.Contains(err.Error(), "open snapshot source directory") {
+		t.Fatalf("expected the symlinked stack directory to be refused, got %v", err)
+	}
+	if _, ran := findRecordedCall(runner.calls, cmdexec.BinTar); ran {
+		t.Fatal("expected tar not to run for a symlinked stack directory")
+	}
+}
+
+func TestArchiveStackFilesStopsWhenStackDirectoryCannotBeOpened(t *testing.T) {
+	origOpenStackDir := openStackDir
+	t.Cleanup(func() { openStackDir = origOpenStackDir })
+	openStackDir = mockFailingOpenStackDir
+
+	root := t.TempDir()
+	snapMount := filepath.Join(root, "mnt_snap")
+	if err := os.MkdirAll(filepath.Join(snapMount, "site1"), 0o750); err != nil {
+		t.Fatalf("mkdir snap source: %v", err)
+	}
+	runner := &fakeArchiveRunner{}
+	engine := NewEngine(runner)
+	outPath := filepath.Join(root, "stage", "site1_files.tar.zst")
+
+	_, err := engine.ArchiveStackFiles(context.Background(), snapMount, "site1", &config.FilesConfig{}, 3, outPath)
+
+	if err == nil || !strings.Contains(err.Error(), "simulated stack directory open failure") {
+		t.Fatalf("expected the failed open to stop the backup, got %v", err)
+	}
+	if _, ran := findRecordedCall(runner.calls, cmdexec.BinTar); ran {
+		t.Fatal("expected tar not to run when the stack directory cannot be opened")
+	}
+}
+
+func TestArchiveStackFilesReportsStackDirectoryCloseFailure(t *testing.T) {
+	origOpenStackDir := openStackDir
+	t.Cleanup(func() { openStackDir = origOpenStackDir })
+	openStackDir = mockClosedOpenStackDir
+
+	root := t.TempDir()
+	snapMount := filepath.Join(root, "mnt_snap")
+	if err := os.MkdirAll(filepath.Join(snapMount, "site1"), 0o750); err != nil {
+		t.Fatalf("mkdir snap source: %v", err)
+	}
+	runner := &fakeArchiveRunner{}
+	engine := NewEngine(runner)
+	outPath := filepath.Join(root, "stage", "site1_files.tar.zst")
+
+	_, err := engine.ArchiveStackFiles(context.Background(), snapMount, "site1", &config.FilesConfig{}, 3, outPath)
+
+	if err == nil || !strings.Contains(err.Error(), "close snapshot source directory") || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected the failed close of the stack directory to be reported, got %v", err)
+	}
+	if _, ran := findRecordedCall(runner.calls, cmdexec.BinTar); ran {
+		t.Fatal("expected tar not to run when the stack directory descriptor is unusable")
+	}
+}
+
+func TestArchiveStackFilesClosesStackDirectoryDescriptor(t *testing.T) {
+	origOpenRoot, origOpenStackDir := openRoot, openStackDir
+	t.Cleanup(func() { openRoot, openStackDir = origOpenRoot, origOpenStackDir })
+	openStackDir = recordingOpenStackDir
+
+	cases := []struct {
+		runner  *fakeArchiveRunner
+		setup   func()
+		name    string
+		wantErr string
+		wantTar bool
+	}{
+		{name: "archive created", runner: &fakeArchiveRunner{}, wantTar: true},
+		{name: "tar exited with an error", runner: &fakeArchiveRunner{runErr: errors.New("tar exited with status 2")}, wantErr: "status 2", wantTar: true},
+		{name: "sanitizer root differs", runner: &fakeArchiveRunner{}, setup: func() { openRoot = mockParentOpenRoot }, wantErr: "differs from the directory passed to tar"},
+		{name: "archive unexpectedly empty", runner: &fakeArchiveRunner{writeEmpty: true}, wantErr: "unexpectedly empty", wantTar: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			openRoot = origOpenRoot
+			if tc.setup != nil {
+				tc.setup()
+			}
+			root := t.TempDir()
+			snapMount := filepath.Join(root, "mnt_snap")
+			if err := os.MkdirAll(filepath.Join(snapMount, "site1"), 0o750); err != nil {
+				t.Fatalf("mkdir snap source: %v", err)
+			}
+			outPath := filepath.Join(root, "stage", "site1_files.tar.zst")
+			engine := NewEngine(tc.runner)
+			recordedStackDir = nil
+
+			_, err := engine.ArchiveStackFiles(context.Background(), snapMount, "site1", &config.FilesConfig{}, 3, outPath)
+
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+			if recordedStackDir == nil {
+				t.Fatal("expected the stack directory to be opened")
+			}
+			if _, statErr := recordedStackDir.Stat(); !errors.Is(statErr, os.ErrClosed) {
+				t.Fatalf("expected the stack directory descriptor to be closed, got %v", statErr)
+			}
+			_, ran := findRecordedCall(tc.runner.calls, cmdexec.BinTar)
+			if ran != tc.wantTar {
+				t.Fatalf("expected tar to run: %t, got %t", tc.wantTar, ran)
+			}
+			if ran && tc.runner.directoryInfo() == nil {
+				t.Fatal("expected tar to receive the stack directory descriptor")
+			}
+		})
+	}
+}
+
 func TestArchiveStackFilesRejectsUnsafeStackRelDir(t *testing.T) {
 	t.Parallel()
 
@@ -535,6 +667,7 @@ func TestArchiveHostFilesErrors(t *testing.T) {
 func TestStreamTarToZstdFileErrors(t *testing.T) {
 	root := t.TempDir()
 	outPath := filepath.Join(root, "stream.tar.zst")
+	stackDir := openTestDirectory(t, root)
 
 	origPipe := archivePipe
 	origCreate := archiveCreateFile
@@ -595,7 +728,7 @@ func TestStreamTarToZstdFileErrors(t *testing.T) {
 				tc.setup()
 			}
 			engine := NewEngine(&fakeArchiveRunner{zstdErr: tc.zstdErr})
-			if _, err := engine.streamSanitizedStackTarToZstdFile(context.Background(), root, []string{"-cpf", "-"}, 3, outPath, 1<<20); err == nil {
+			if _, err := engine.streamSanitizedStackTarToZstdFile(context.Background(), root, stackDir, []string{"-cpf", "-"}, 3, outPath, 1<<20); err == nil {
 				t.Fatalf("expected streamSanitizedStackTarToZstdFile error for %s", tc.name)
 			}
 		})

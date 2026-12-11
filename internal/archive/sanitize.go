@@ -91,6 +91,7 @@ func openSanitizePipeline(outPath string) (*sanitizePipelineFiles, error) {
 func (e *Engine) streamFilteredTarToZstdFile(
 	ctx context.Context,
 	tarArgs []string,
+	dirFD *os.File,
 	zstdLevel int,
 	outPath string,
 	maxBytes int64,
@@ -110,6 +111,7 @@ func (e *Engine) streamFilteredTarToZstdFile(
 			Name:   cmdexec.BinTar,
 			Args:   tarArgs,
 			Stdout: pf.tarPW,
+			DirFD:  dirFD,
 		})
 		if tarErr != nil {
 			cancelStream()
@@ -163,6 +165,7 @@ func (e *Engine) streamFilteredTarToZstdFile(
 func (e *Engine) streamSanitizedStackTarToZstdFile(
 	ctx context.Context,
 	snapSourceDir string,
+	stackDir *os.File,
 	tarArgs []string,
 	zstdLevel int,
 	outPath string,
@@ -172,8 +175,19 @@ func (e *Engine) streamSanitizedStackTarToZstdFile(
 	if rootErr != nil {
 		return StackArchiveResult{}, fmt.Errorf("open snapshot root %q: %w", snapSourceDir, rootErr)
 	}
+	matches, matchErr := sameOpenDirectory(stackDir, snapRoot)
+	if matchErr != nil || !matches {
+		closeRootErr := snapRoot.Close()
+		if matchErr != nil {
+			return StackArchiveResult{}, errors.Join(matchErr, closeRootErr)
+		}
+		return StackArchiveResult{}, errors.Join(
+			fmt.Errorf("sanitizer root %q differs from the directory passed to tar", snapSourceDir),
+			closeRootErr,
+		)
+	}
 
-	res, streamErr := e.streamFilteredTarToZstdFile(ctx, tarArgs, zstdLevel, outPath, maxBytes, func(sCtx context.Context, r io.Reader, w io.Writer) ([]string, error) {
+	res, streamErr := e.streamFilteredTarToZstdFile(ctx, tarArgs, stackDir, zstdLevel, outPath, maxBytes, func(sCtx context.Context, r io.Reader, w io.Writer) ([]string, error) {
 		return sanitizeStackTarStream(sCtx, snapRoot, r, w)
 	})
 	closeRootErr := snapRoot.Close()
