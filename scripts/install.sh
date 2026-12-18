@@ -4,6 +4,7 @@ shopt -s inherit_errexit
 
 REPO="webstudiobond/backup-recovery-orchestrator"
 BIN_NAME="bro"
+INSTALL_TMP_DIR=""
 
 die() {
   local message
@@ -20,7 +21,15 @@ usage() {
 }
 
 cleanup() {
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM ERR
+  case "${INSTALL_TMP_DIR:-}" in
+  "")
+    ;;
+  *)
+    rm -rf -- "${INSTALL_TMP_DIR}"
+    INSTALL_TMP_DIR=""
+    ;;
+  esac
 }
 
 has_command() {
@@ -277,12 +286,11 @@ main() {
   test -n "${expected_hash}" || die "Checksum digest for ${asset_name} is missing from release metadata"
   validate_sha256_digest "${expected_hash}"
 
-  local tmp_dir
-  tmp_dir="$(mktemp -d)" || die "Failed to create temporary directory"
-  trap 'rm -rf "${tmp_dir}"' EXIT INT TERM
+  INSTALL_TMP_DIR="$(mktemp -d)" || die "Failed to create temporary directory"
+  trap cleanup EXIT INT TERM ERR
 
   local target_path
-  target_path="${tmp_dir}/${asset_name}"
+  target_path="${INSTALL_TMP_DIR}/${asset_name}"
 
   printf "Downloading %s...\n" "${asset_name}"
   curl -fSsL "${download_url}" -o "${target_path}" || die "Failed to download ${asset_name}"
@@ -301,7 +309,7 @@ main() {
 
 case "${BASH_SOURCE[0]}" in
 "${0}" | "${BASH_SOURCE_OVERRIDE:-}")
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT INT TERM ERR
   main "$@"
   ;;
 *)

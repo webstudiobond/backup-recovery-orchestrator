@@ -778,3 +778,17 @@ test_install_entrypoint_execution() {
   )"
   assert_contains "Usage:" "${output}"
 }
+
+test_install_cleanup_removes_tmp_dir() {
+  local tracked_dir
+  tracked_dir="$(mktemp -d)"
+  assert_directory_exists "${tracked_dir}"
+
+  (
+    INSTALL_TMP_DIR="${tracked_dir}"
+    cleanup
+    assert_equals "" "${INSTALL_TMP_DIR}"
+  )
+  assert_successful_code
+  assert_file_not_exists "${tracked_dir}"
+}

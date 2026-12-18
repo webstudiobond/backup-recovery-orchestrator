@@ -6,18 +6,22 @@ SERVICE_NAME="bro-full.service"
 TIMER_NAME="bro-full.timer"
 SYSTEMD_RUN_DIR="${SYSTEMD_RUN_DIR:-/run/systemd/system}"
 
-CONFIG_DIR="${CONFIG_DIR:-/etc/bro}"
-DOC_DIR="${DOC_DIR:-/usr/share/doc/bro}"
-SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/bro-full.service}"
-TIMER_FILE="${TIMER_FILE:-/etc/systemd/system/bro-full.timer}"
-MODULES_FILE="${MODULES_FILE:-/etc/modules-load.d/lvm-snapshot.conf}"
-RUN_DIR="${RUN_DIR:-/run/bro}"
+CONFIG_DIR="/etc/bro"
+DOC_DIR="/usr/share/doc/bro"
+SERVICE_FILE="/etc/systemd/system/bro-full.service"
+TIMER_FILE="/etc/systemd/system/bro-full.timer"
+MODULES_FILE="/etc/modules-load.d/lvm-snapshot.conf"
+RUN_DIR="/run/bro"
 
 die() {
   local message
   message="${1:-Unexpected failure}"
   printf "Error: %s\n" "${message}" >&2
   exit 1
+}
+
+warn() {
+  printf "Warning: %s\n" "$1" >&2
 }
 
 usage() {
@@ -32,7 +36,7 @@ usage() {
 }
 
 cleanup() {
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM ERR
 }
 
 check_systemd_active() {
@@ -47,7 +51,7 @@ reload_systemd() {
   systemd_state="$(check_systemd_active)"
   case "${systemd_state}" in
   yes)
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || warn "systemd could not reload its units"
     systemctl reset-failed "${SERVICE_NAME}" "${TIMER_NAME}" >/dev/null 2>&1 || true
     ;;
   *)
@@ -55,13 +59,48 @@ reload_systemd() {
   esac
 }
 
+path_state() {
+  local path
+  local present
+  path="$1"
+  present="no"
+  if test -e "${path}" || test -L "${path}"; then
+    present="yes"
+  fi
+  printf "%s" "${present}"
+}
+
+remove_entry() {
+  local mode
+  local path
+  local present
+  mode="$1"
+  path="$2"
+  present="$(path_state "${path}")"
+  case "${present}" in
+  yes)
+    rm "${mode}" -- "${path}" 2>/dev/null || warn "${path} could not be removed"
+    ;;
+  *)
+    ;;
+  esac
+}
+
+remove_directory() {
+  remove_entry "-rf" "$1"
+}
+
+remove_file() {
+  remove_entry "-f" "$1"
+}
+
 purge_residual_files() {
-  test -d "${CONFIG_DIR}" && rm -rf "${CONFIG_DIR}" 2>/dev/null || true
-  test -d "${DOC_DIR}" && rm -rf "${DOC_DIR}" 2>/dev/null || true
-  test -f "${SERVICE_FILE}" && rm -f "${SERVICE_FILE}" 2>/dev/null || true
-  test -f "${TIMER_FILE}" && rm -f "${TIMER_FILE}" 2>/dev/null || true
-  test -f "${MODULES_FILE}" && rm -f "${MODULES_FILE}" 2>/dev/null || true
-  test -d "${RUN_DIR}" && rm -rf "${RUN_DIR}" 2>/dev/null || true
+  remove_directory "${CONFIG_DIR}"
+  remove_directory "${DOC_DIR}"
+  remove_file "${SERVICE_FILE}"
+  remove_file "${TIMER_FILE}"
+  remove_file "${MODULES_FILE}"
+  remove_directory "${RUN_DIR}"
 }
 
 main() {
@@ -83,8 +122,8 @@ main() {
     return 0
     ;;
   purge)
-    reload_systemd
     purge_residual_files
+    reload_systemd
     ;;
   remove | upgrade | failed-upgrade | abort-install | abort-upgrade | disappear | [0-9]* | "")
     reload_systemd
@@ -100,7 +139,7 @@ main() {
 
 case "${BASH_SOURCE[0]}" in
 "${0}" | "${BASH_SOURCE_OVERRIDE:-}")
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT INT TERM ERR
   main "$@"
   ;;
 *)

@@ -11,6 +11,7 @@ ARCHITECTURES_NAME="amd64 arm64"
 DESCRIPTION_NAME="Backup & Recovery Orchestrator APT Repository"
 KEEP_COUNT=50
 REPO_GNUPGHOME=""
+REPO_APT_CONF=""
 
 die() {
   local message
@@ -28,6 +29,14 @@ usage() {
 
 cleanup() {
   trap - EXIT INT TERM ERR
+  case "${REPO_APT_CONF:-}" in
+  "")
+    ;;
+  *)
+    rm -f "${REPO_APT_CONF}"
+    REPO_APT_CONF=""
+    ;;
+  esac
   case "${REPO_GNUPGHOME:-}" in
   "")
     ;;
@@ -163,14 +172,13 @@ generate_deb_repo() {
     local binary_dir
     binary_dir="${deb_root}/dists/${SUITE_NAME}/${COMPONENTS_NAME}/binary-${arch}"
     mkdir -p "${binary_dir}"
-    (cd "${deb_root}" && dpkg-scanpackages --arch "${arch}" pool/main /dev/null >"${binary_dir}/Packages") || die "Failed to scan deb packages for ${arch}"
+    (cd "${deb_root}" && dpkg-scanpackages --arch "${arch}" pool/main /dev/null) >"${binary_dir}/Packages" || die "Failed to scan deb packages for ${arch}"
     gzip -9nc "${binary_dir}/Packages" >"${binary_dir}/Packages.gz" || die "Failed to compress Packages index for ${arch}"
   done
 
   local dist_dir
   dist_dir="${deb_root}/dists/${SUITE_NAME}"
-  local config_file
-  config_file="${dist_dir}/apt-ftparchive.conf"
+  REPO_APT_CONF="$(mktemp)" || die "Failed to create temporary apt-ftparchive config"
 
   printf "APT::FTPArchive::Release::Origin \"%s\";\nAPT::FTPArchive::Release::Label \"%s\";\nAPT::FTPArchive::Release::Suite \"%s\";\nAPT::FTPArchive::Release::Codename \"%s\";\nAPT::FTPArchive::Release::Architectures \"%s\";\nAPT::FTPArchive::Release::Components \"%s\";\nAPT::FTPArchive::Release::Description \"%s\";\n" \
     "${ORIGIN_NAME}" \
@@ -179,10 +187,11 @@ generate_deb_repo() {
     "${CODENAME_NAME}" \
     "${ARCHITECTURES_NAME}" \
     "${COMPONENTS_NAME}" \
-    "${DESCRIPTION_NAME}" >"${config_file}"
+    "${DESCRIPTION_NAME}" >"${REPO_APT_CONF}"
 
-  (cd "${dist_dir}" && apt-ftparchive -c "${config_file}" release . >Release) || die "Failed to generate Release file"
-  rm -f "${config_file}"
+  (cd "${dist_dir}" && apt-ftparchive -c "${REPO_APT_CONF}" release . >Release) || die "Failed to generate Release file"
+  rm -f "${REPO_APT_CONF}"
+  REPO_APT_CONF=""
 
   sign_detached "${dist_dir}/Release" "${dist_dir}/Release.gpg"
   sign_clearsign "${dist_dir}/Release" "${dist_dir}/InRelease"

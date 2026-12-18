@@ -17,7 +17,7 @@ usage() {
 }
 
 cleanup() {
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM ERR
 }
 
 check_lvm() {
@@ -99,7 +99,7 @@ main() {
 
 case "${BASH_SOURCE[0]}" in
 "${0}" | "${BASH_SOURCE_OVERRIDE:-}")
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT INT TERM ERR
   main "$@"
   ;;
 *)

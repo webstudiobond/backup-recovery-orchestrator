@@ -41,8 +41,11 @@ test_postremove_die_default() {
 }
 
 test_postremove_trace() {
+  local non_existent_dir
+  non_existent_dir="$(mktemp -d)"
+  rm -rf "${non_existent_dir}"
   (
-    TRACE=1 main 0
+    SYSTEMD_RUN_DIR="${non_existent_dir}" TRACE=1 main 0
   )
   assert_successful_code
 }
@@ -59,51 +62,190 @@ test_postremove_without_systemd() {
 
 test_postremove_with_systemd() {
   local tmp_run
+  local log
   tmp_run="$(mktemp -d)"
+  log="$(mktemp)"
   (
     systemctl() {
+      printf '%s\n' "$*" >>"${log}"
       return 0
     }
     SYSTEMD_RUN_DIR="${tmp_run}" main remove
     systemctl >/dev/null
   )
   assert_successful_code
-  rm -rf "${tmp_run}"
+  assert_file_contains "${log}" "daemon-reload"
+  assert_file_contains "${log}" "reset-failed bro-full.service bro-full.timer"
+  rm -rf "${tmp_run}" "${log}"
 }
 
-test_postremove_purge() {
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
+test_postremove_ignores_environment_path_overrides() {
+  local sentinel
+  sentinel="$(mktemp -d)"
+  (
+    export CONFIG_DIR="${sentinel}"
+    export DOC_DIR="${sentinel}"
+    export SERVICE_FILE="${sentinel}/keep"
+    export TIMER_FILE="${sentinel}/keep"
+    export MODULES_FILE="${sentinel}/keep"
+    export RUN_DIR="${sentinel}"
+    source ./scripts/postremove.sh
+    assert_equals "/etc/bro" "${CONFIG_DIR}"
+    assert_equals "/usr/share/doc/bro" "${DOC_DIR}"
+    assert_equals "/etc/systemd/system/bro-full.service" "${SERVICE_FILE}"
+    assert_equals "/etc/systemd/system/bro-full.timer" "${TIMER_FILE}"
+    assert_equals "/etc/modules-load.d/lvm-snapshot.conf" "${MODULES_FILE}"
+    assert_equals "/run/bro" "${RUN_DIR}"
+  )
+  assert_directory_exists "${sentinel}"
+  rm -rf "${sentinel}"
+}
 
-  local cfg_dir="${tmp_dir}/cfg"
-  local doc_dir="${tmp_dir}/doc"
-  local srv_file="${tmp_dir}/srv.service"
-  local tmr_file="${tmp_dir}/tmr.timer"
-  local mod_file="${tmp_dir}/mod.conf"
-  local run_dir="${tmp_dir}/run/bro"
-
-  mkdir -p "${cfg_dir}" "${doc_dir}" "${run_dir}"
-  touch "${srv_file}" "${tmr_file}" "${mod_file}" "${run_dir}/bro.lock"
+test_postremove_purge_order() {
+  local tmp_run
+  local log
+  tmp_run="$(mktemp -d)"
+  log="$(mktemp)"
 
   (
-    CONFIG_DIR="${cfg_dir}" \
-      DOC_DIR="${doc_dir}" \
-      SERVICE_FILE="${srv_file}" \
-      TIMER_FILE="${tmr_file}" \
-      MODULES_FILE="${mod_file}" \
-      RUN_DIR="${run_dir}" \
-      main purge
+    path_state() {
+      printf "yes"
+    }
+    rm() {
+      test $# -eq 0 && return 0
+      printf 'rm %s\n' "$*" >>"${log}"
+      return 0
+    }
+    systemctl() {
+      test $# -eq 0 && return 0
+      printf 'systemctl %s\n' "$*" >>"${log}"
+      return 0
+    }
+    SYSTEMD_RUN_DIR="${tmp_run}" main purge
+    path_state >/dev/null
+    rm >/dev/null
+    systemctl >/dev/null
   )
   assert_successful_code
 
-  assert_file_not_exists "${cfg_dir}"
-  assert_file_not_exists "${doc_dir}"
-  assert_file_not_exists "${srv_file}"
-  assert_file_not_exists "${tmr_file}"
-  assert_file_not_exists "${mod_file}"
-  assert_file_not_exists "${run_dir}"
+  local expected
+  expected="rm -rf -- /etc/bro
+rm -rf -- /usr/share/doc/bro
+rm -f -- /etc/systemd/system/bro-full.service
+rm -f -- /etc/systemd/system/bro-full.timer
+rm -f -- /etc/modules-load.d/lvm-snapshot.conf
+rm -rf -- /run/bro
+systemctl daemon-reload
+systemctl reset-failed bro-full.service bro-full.timer"
+  local actual
+  actual="$(grep -v '^$' "${log}")"
+  assert_equals "${expected}" "${actual}"
+
+  rm -rf "${tmp_run}" "${log}"
+}
+
+test_postremove_purge_skips_missing_paths() {
+  local tmp_run
+  local log
+  tmp_run="$(mktemp -d)"
+  log="$(mktemp)"
+
+  (
+    path_state() {
+      printf "no"
+    }
+    rm() {
+      test $# -eq 0 && return 0
+      printf 'rm %s\n' "$*" >>"${log}"
+      return 0
+    }
+    systemctl() {
+      test $# -eq 0 && return 0
+      printf 'systemctl %s\n' "$*" >>"${log}"
+      return 0
+    }
+    SYSTEMD_RUN_DIR="${tmp_run}" main purge
+    path_state >/dev/null
+    rm >/dev/null
+    systemctl >/dev/null
+  )
+  assert_successful_code
+  assert_file_not_contains "${log}" "rm "
+  assert_file_contains "${log}" "systemctl daemon-reload"
+
+  rm -rf "${tmp_run}" "${log}"
+}
+
+test_postremove_remove_helpers_handle_real_paths_and_broken_symlinks() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  local target_dir="${tmp_dir}/cfg"
+  local target_file="${tmp_dir}/unit.service"
+  local broken_link="${tmp_dir}/broken.service"
+
+  mkdir -p "${target_dir}"
+  touch "${target_dir}/config.json" "${target_file}"
+  ln -s "${tmp_dir}/nonexistent" "${broken_link}"
+
+  remove_directory "${target_dir}"
+  remove_file "${target_file}"
+  remove_file "${broken_link}"
+
+  assert_file_not_exists "${target_dir}"
+  assert_file_not_exists "${target_file}"
+  if test -L "${broken_link}"; then
+    fail "expected broken symlink to be removed"
+  fi
 
   rm -rf "${tmp_dir}"
+}
+
+test_postremove_purge_warns_when_removals_fail() {
+  local tmp_run
+  local output
+  local expected
+  tmp_run="$(mktemp -d)"
+
+  expected="Warning: /etc/bro could not be removed
+Warning: /usr/share/doc/bro could not be removed
+Warning: /etc/systemd/system/bro-full.service could not be removed
+Warning: /etc/systemd/system/bro-full.timer could not be removed
+Warning: /etc/modules-load.d/lvm-snapshot.conf could not be removed
+Warning: /run/bro could not be removed
+Warning: systemd could not reload its units"
+
+  output="$(
+    path_state() {
+      printf "yes"
+    }
+    rm() {
+      case "${1:-}" in
+      "")
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+      esac
+    }
+    systemctl() {
+      case "${1:-}" in
+      daemon-reload)
+        return 1
+        ;;
+      *)
+        return 0
+        ;;
+      esac
+    }
+    SYSTEMD_RUN_DIR="${tmp_run}" main purge 2>&1
+    path_state >/dev/null
+    rm >/dev/null
+    systemctl >/dev/null
+  )"
+  assert_equals "${expected}" "${output}"
+
+  rm -rf "${tmp_run}"
 }
 
 test_postremove_actions() {
@@ -121,6 +263,28 @@ test_postremove_actions() {
     SYSTEMD_RUN_DIR="${non_existent_dir}" main disappear
   )
   assert_successful_code
+}
+
+test_postremove_warns_when_reload_fails() {
+  local tmp_run
+  local output
+  tmp_run="$(mktemp -d)"
+  output="$(
+    systemctl() {
+      case "${1:-}" in
+      daemon-reload)
+        return 1
+        ;;
+      *)
+        return 0
+        ;;
+      esac
+    }
+    SYSTEMD_RUN_DIR="${tmp_run}" main remove 2>&1
+    systemctl >/dev/null
+  )"
+  assert_equals "Warning: systemd could not reload its units" "${output}"
+  rm -rf "${tmp_run}"
 }
 
 test_postremove_entrypoint_execution() {

@@ -28,7 +28,6 @@ go-verify: go-check go-test go-vulncheck
 shell-lint:
 	shellcheck --enable=all -x $(ALL_SCRIPTS)
 	shfmt -d -s -i 2 $(ALL_SCRIPTS)
-	checkbashisms -f $(ALL_SCRIPTS) || true
 
 shell-fmt:
 	shfmt -w -s -i 2 $(ALL_SCRIPTS)
