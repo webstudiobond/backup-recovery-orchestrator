@@ -38,12 +38,9 @@
     { "path": "element-web/.env", "owner": "root:root", "file_mode": "0600" },
     { "path": "livekit", "owner": "stack:stack", "dir_mode": "0700", "file_mode": "0600", "recursive": true },
     { "path": "livekit/.env", "owner": "root:root", "file_mode": "0600" },
-    { "path": "lk-jwt-service", "owner": "stack:stack", "dir_mode": "0700", "file_mode": "0600", "recursive": true },
-    { "path": "lk-jwt-service/.env", "owner": "root:root", "file_mode": "0600" },
     { "path": "tuwunel", "owner": "stack:stack", "dir_mode": "0700", "file_mode": "0600", "recursive": true },
     { "path": "tuwunel/.env", "owner": "root:root", "file_mode": "0600" },
-    { "path": "telegram", "owner": "stack:stack", "dir_mode": "0700", "file_mode": "0600", "recursive": true },
-    { "path": "valkey", "owner": "stack:stack", "dir_mode": "0700", "file_mode": "0600", "recursive": true }
+    { "path": "telegram", "owner": "stack:stack", "dir_mode": "0700", "file_mode": "0600", "recursive": true }
   ],
   "reverse_proxy": {
     "acme_names": ["matrix", "element", "livekit", "matrix_rtc"],
